@@ -5,7 +5,8 @@ import re
 
 from sqlglot import exp
 
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, Review, SafeDiv, Scalar, Star, Un)
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, OverRows, OverValues, Review,
+                 SafeDiv, Scalar, Star, Un)
 
 RESERVED = {
     "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CAST", "CHECK", "COLUMN",
@@ -24,6 +25,8 @@ PREC = {"OR": 1, "AND": 2, "NOT": 3, "=": 4, "<>": 4, "<": 4, ">": 4, "<=": 4, "
 BIN = {"+": exp.Add, "-": exp.Sub, "*": exp.Mul, "/": exp.Div, "=": exp.EQ, "<>": exp.NEQ, "<": exp.LT,
        ">": exp.GT, "<=": exp.LTE, ">=": exp.GTE, "AND": exp.And, "OR": exp.Or}
 AGG_CLS = {"SUM": exp.Sum, "AVG": exp.Avg, "MIN": exp.Min, "MAX": exp.Max, "MEDIAN": exp.Median}
+# re-adding grouped values in a window: SUM(SUM(x)), SUM(COUNT(x)), MIN(MIN(x)), MAX(MAX(x))
+REAGG = {"SUM": exp.Sum, "COUNT": exp.Sum, "MIN": exp.Min, "MAX": exp.Max}
 
 
 def snake(name: str) -> str:
@@ -66,6 +69,8 @@ def literal(v) -> exp.Expression:
 
 
 def not_null(e: exp.Expression) -> exp.Expression:
+    if e.find(exp.Select) is not None:
+        e = exp.Paren(this=e)        # NOT (SELECT ...) IS NULL, NOT (a + (SELECT ...)) IS NULL
     return exp.Not(this=exp.Is(this=e, expression=exp.Null()))
 
 
@@ -85,11 +90,15 @@ class Renderer:
     """IR -> sqlglot. `col_fn(Col)` places columns; `agg_fn(Agg)` may redirect an aggregate to a
     pre-computed column (multi-grain queries); `scalar_fn(Scalar)` builds filter-independent subqueries."""
 
-    def __init__(self, dialect: str, col_fn, agg_fn=None, scalar_fn=None):
+    def __init__(self, dialect: str, col_fn, agg_fn=None, scalar_fn=None, generic: bool = False, over_fn=None,
+                 rows_fn=None):
+        self.over_fn = over_fn          # OverValues -> a column of its own CTE (insight SQL)
+        self.rows_fn = rows_fn          # OverRows -> a window partitioned by the visual's other columns
         self.dialect = dialect
         self.col_fn = col_fn
         self.agg_fn = agg_fn
         self.scalar_fn = scalar_fn
+        self.generic = generic          # a measure's own SQL (no visual): totals print as OVER ()
 
     def _child(self, node, parent_prec: int, right: bool = False, strict_ops=("-", "/")) -> exp.Expression:
         e = self.r(node)
@@ -143,6 +152,33 @@ class Renderer:
             e = exp.Null()
             e.add_comments([" REVIEW: value that ignores filters "])
             return e
+        if isinstance(n, OverRows):
+            res = self.rows_fn(n) if self.rows_fn else None
+            if res is not None:
+                return res
+            if n.tie is not None:
+                e = exp.Null()
+                e.add_comments([f" running total of the first RANK rows by the measure then {n.col.column} (ROW_NUMBER "
+                                f"and a self-join on the rank): see the insight SQL "])
+                return e
+            e = rows_window(n, self, [])
+            e.add_comments([f" PARTITION BY the visual's columns except {n.col.table}[{n.col.column}]; one row per "
+                            f"{n.col.column} "])
+            return e
+        if isinstance(n, OverValues):
+            res = self.over_fn(n) if self.over_fn else None
+            if res is not None:
+                return res
+            # a measure on its own has no visual cell: show the per-value measure and how it is combined
+            inner = self.r(n.inner)
+            if n.func == "SET":
+                inner.add_comments([f" over the rows whose {n.col.table}[{n.col.column}] is in the visual cell's "
+                                    f"shifted date range: see the insight SQL "])
+                return inner
+            e = exp.Count(this=inner) if n.func == "COUNT" else AGG_CLS[n.func](this=inner)
+            e.add_comments([f" per value of {n.col.table}[{n.col.column}] in range for each visual cell "
+                            f"(GROUP BY {n.col.column}, then a range join): see the insight SQL "])
+            return e
         if isinstance(n, Review):
             e = exp.Null()
             e.add_comments([f" REVIEW: {n.reason} "])
@@ -159,6 +195,18 @@ class Renderer:
             res = self.agg_fn(a)
             if res is not None:
                 return res
+        e = self._agg(a)
+        if a.ignore is not None and self.generic:
+            # a measure on its own has no visual: show the total as a window and say how to partition it
+            if not a.distinct and a.func in REAGG:
+                w = exp.Window(this=REAGG[a.func](this=e), partition_by=[])
+                w.add_comments([f" PARTITION BY the visual's dimensions except {a.ignore.fields()} "])
+                return w
+            e.add_comments([f" a separate total per insight, grouped by the visual's dimensions except "
+                            f"{a.ignore.fields()} "])
+        return e
+
+    def _agg(self, a: Agg) -> exp.Expression:
         if isinstance(a.arg, Star):
             inner = exp.Star() if a.pred is None else exp.Case(ifs=[exp.If(this=self.r(a.pred), true=literal(1))])
             return exp.Count(this=inner)
@@ -180,6 +228,22 @@ class Renderer:
             res = _sqlite_date_fn(name, a)
             if res is not None:
                 return res
+        if name in ("EDATE", "EOMONTH") and len(a) == 2:
+            # DAX EDATE / EOMONTH: n months later, clamped to the end of a shorter month (every dialect's month
+            # arithmetic clamps the same way, except Oracle's ADD_MONTHS: see below)
+            if d == "oracle":
+                # ADD_MONTHS moves a month end to the target month's end (Sep 30 -> Aug 31); DAX keeps the day
+                # (Aug 30): the start of the month moved, plus the day, capped by ADD_MONTHS
+                start = exp.Anonymous(this="ADD_MONTHS", expressions=[
+                    exp.Anonymous(this="TRUNC", expressions=[a[0], literal("MM")]), a[1].copy()])
+                day = exp.Sub(this=exp.Extract(this=exp.var("DAY"), expression=a[0].copy()), expression=literal(1))
+                shifted = exp.Least(this=exp.Anonymous(this="ADD_MONTHS", expressions=[a[0].copy(), a[1].copy()]),
+                                    expressions=[exp.Add(this=start, expression=exp.Paren(this=day))])
+            else:
+                shifted = exp.DateAdd(this=a[0], expression=a[1], unit=exp.var("MONTH"))
+            if name == "EDATE":
+                return shifted
+            return exp.Anonymous(this="EOMONTH", expressions=a) if d == "tsql" else exp.LastDay(this=shifted)
         if name in ("YEAR", "MONTH", "DAY"):
             return {"YEAR": exp.Year, "MONTH": exp.Month, "DAY": exp.Day}[name](this=a[0])
         if name in ("QUARTER", "HOUR", "MINUTE", "SECOND", "WEEKDAY", "WEEKNUM"):
@@ -237,6 +301,31 @@ class Renderer:
 
 
 _STRFTIME_PART = {"YEAR": "%Y", "MONTH": "%m", "DAY": "%d", "HOUR": "%H", "MINUTE": "%M", "SECOND": "%S"}
+
+
+def rows_window(n: OverRows, rnd: "Renderer", partition: list) -> exp.Expression:
+    """The window of an OverRows: RANK() / DENSE_RANK() / SUM(x) OVER (PARTITION BY ... ORDER BY [M] ...).
+    DAX compares BLANK as 0, so the order is COALESCE([M], 0)."""
+    order = None
+    if n.order is not None:
+        # the key is never NULL (COALESCE): use the dialect's own NULL placement so nothing extra is printed
+        try:
+            import sqlglot
+            small = sqlglot.Dialect.get_or_raise(rnd.dialect).NULL_ORDERING == "nulls_are_small"
+        except Exception:  # noqa: BLE001
+            small = True
+        key = exp.Coalesce(this=rnd.r(n.order), expressions=[literal(0)])
+        order = exp.Order(expressions=[exp.Ordered(this=key, desc=n.desc, nulls_first=small != n.desc)])
+    if n.kind in ("RANK", "DENSE_RANK"):
+        return exp.Window(this=exp.Rank() if n.kind == "RANK" else exp.DenseRank(), partition_by=partition,
+                          order=order)
+    total = exp.Sum(this=rnd.r(n.summed))
+    if n.kind == "RUNNING_SUM":
+        # RANGE: rows tied with the current one are included, as "rank <= current rank" includes them
+        return exp.Window(this=total, partition_by=partition, order=order,
+                          spec=exp.WindowSpec(kind="RANGE", start="UNBOUNDED", start_side="PRECEDING",
+                                              end="CURRENT ROW"))
+    return exp.Window(this=total, partition_by=partition)
 
 
 def _sqlite_date_fn(name: str, a: list) -> exp.Expression | None:

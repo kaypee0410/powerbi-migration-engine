@@ -67,7 +67,9 @@ def test_aggregate_inside_a_filter_condition_needs_review(model):
                       "Above Avg Rows": "COUNTROWS(FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])))",
                       "Above Avg Sum": "SUMX(FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])), Sales[Amount])",
                       "Boolean Max": "CALCULATE([Total], Sales[Amount] >= MAX(Sales[Amount]))"})
-    for name in ("From Selected Day", "Above Avg Rows", "Above Avg Sum", "Boolean Max"):
+    # "Boolean Max" (a boolean CALCULATE filter) is a filter with a value of the visual cell: translated, see
+    # test_querygen.py::test_filter_with_a_value_from_the_cell
+    for name in ("From Selected Day", "Above Avg Rows", "Above Avg Sum"):
         t, s = sql(model, name)
         assert t.status == "Needs review", name
         assert any("filter condition" in r for r in t.reviews), name
@@ -308,3 +310,48 @@ def test_blank_date_is_before_every_date(model):
                              "From 2026": "COUNTROWS(FILTER(Sales, Sales[Day] >= DATE(2026, 1, 1)))"})
     got = {k: v[1] for k, v in _measure_values(model, ["Before 2026", "From 2026"], rows).items()}
     assert got == {"Before 2026": 2, "From 2026": 1}
+
+
+def test_table_qualified_measure_reference_is_a_measure(model):
+    # 'Sales'[Total] names the measure [Total] (DAX lets you qualify a measure with its home table): it must
+    # translate like [Total], count as a dependency, and not be flagged as an unknown column
+    from pbi_insights.analyze.planner import measure_dependencies
+    _with_measures(model, **{"Qualified": "'Sales'[Total] * 2", "Qualified Alias": "Sales[Total]",
+                             "Wrong Table": "Store[Total] * 2"})
+    t, s = sql(model, "Qualified")
+    _, plain = sql(model, "Total")
+    assert not t.reviews and s == f"{plain} * 2"
+    assert sql(model, "Qualified Alias")[0].is_alias
+    assert measure_dependencies(model, ModelIndex(model))["Qualified"] == ["Total"]
+    # a measure qualified with a table it does not live in is still flagged, never guessed
+    assert any("unknown column" in r for r in sql(model, "Wrong Table")[0].reviews)
+
+
+def test_all_on_a_column_is_a_coarser_total_not_a_review(model):
+    _with_measures(model, **{"All Scenarios": "CALCULATE([TY], ALL(Sales[Scenario]))",
+                             "Selected": "CALCULATE([Total], ALLSELECTED(Sales[Scenario]))"})
+    t, s = sql(model, "All Scenarios")
+    assert not t.reviews
+    # the outer Scenario = 1 of [TY] is inside: ALL only removes the filters from outside the CALCULATE
+    assert "SUM(SUM(CASE WHEN Sales.Scenario = 1 THEN Sales.Amount END)) OVER ()" in s
+    assert "PARTITION BY the visual's dimensions except Sales[Scenario]" in s
+    tr, graph = _tr(model)
+    assert classify_measure(t, t.is_alias, graph)[0] == "Total at a coarser grain (ALL)"
+    assert not sql(model, "Selected")[0].reviews
+
+
+def test_all_removes_an_outer_calculate_filter_on_the_same_column(model):
+    _with_measures(model, **{"Inner All": "CALCULATE(CALCULATE([Total], ALL(Sales[Scenario])), Sales[Scenario] = 1)"})
+    _, s = sql(model, "Inner All")
+    assert "CASE WHEN" not in s           # Scenario = 1 is removed again by the inner ALL
+
+
+def test_removefilters_on_the_aggregated_table_is_a_grand_total_usable_in_a_filter(model):
+    # MaxMonthAll / DOS pattern: a REMOVEFILTERS(T) value over T is a fixed number, so it may sit in a filter
+    from pbi_insights.analyze.ir import Scalar
+    _with_measures(model, **{"Last Scenario": "CALCULATE(MAX(Sales[Scenario]), REMOVEFILTERS(Sales))",
+                             "Total Last Scenario": "VAR s = [Last Scenario] RETURN CALCULATE([Total], Sales[Scenario] = s)"})
+    t, s = sql(model, "Last Scenario")
+    assert isinstance(t.ir, Scalar) and s == "(SELECT MAX(Sales.Scenario) FROM Sales)"
+    t, s = sql(model, "Total Last Scenario")
+    assert not t.reviews and "(SELECT MAX(Sales.Scenario) FROM Sales)" in s

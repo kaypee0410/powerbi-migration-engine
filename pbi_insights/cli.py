@@ -9,6 +9,11 @@ from .pipeline import DIALECTS, STEPS, Options, run
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:        # a Windows console (cp1252) cannot print every table name (emoji, CJK): replace, don't crash
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(prog="pbi_insights", description="Inventory a Power BI file for migration and "
                                  "write an Excel workbook (plus a JSON export).")
     ap.add_argument("file", help=".pbix, .pbit or .bim file")

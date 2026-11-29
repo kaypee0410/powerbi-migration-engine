@@ -28,6 +28,29 @@ as the project grows (decisions, conventions, gotchas).
   `Review(reason)`, and the insight's approach becomes "Needs review".
 - Generated SQL targets one view per Power BI table (`vw_<table in snake_case>`), LEFT JOIN from the many side.
 - Keep DAX semantics (filter context, BLANK, one-way filters, grain). See the dax-to-sql skill.
+- ALL / REMOVEFILTERS / ALLEXCEPT / ALLSELECTED as CALCULATE filters set `Agg.ignore` (`ir.Ignore`). If every
+  filter that reaches the table is removed, the value is a `Scalar` (grand total). Otherwise querygen writes
+  `SUM(SUM(x)) OVER (PARTITION BY kept columns)` when that is exact, else a separate `_total` CTE.
+  `FILTER(T, ...)` conjuncts are tracked in `_Ctx.table_preds`: removing or replacing one column of T keeps them.
+- Iterators over one column's values with a measure per value (`AVERAGEX(DATESYTD(Date[Date]), [M])`, or a rolling
+  `AVERAGEX(FILTER(ALL(T[c]), T[c] >= MAX(T[c]) - 2 ...), CALCULATE(...))`) become `ir.OverValues`. In each insight
+  the measure is grouped by the column in a `v<j>` CTE, and an `o<j>` CTE range-joins it to the cell's own
+  `MAX(col)`. A VAR holding a table keeps its DAX (`TableVar`) and is expanded where a table is expected.
+- Time intelligence as a CALCULATE filter becomes `OverValues(func="SET")`: the measure over the fact rows whose
+  date is in the cell's shifted dates. DATEADD and SAMEPERIODLASTYEAR shift each date of the cell (the `d<j>` /
+  `s<j>` CTEs); the other functions use the cell's first or last date, as Microsoft's docs specify.
+- A boolean CALCULATE filter whose value comes from the visual cell (`T[c] = SELECTEDVALUE(P[x])`,
+  `T[c] <= MAX(T[c])`) becomes `OverValues(func="SET")`. Its condition joins the fact rows to the cell's
+  aggregates, with DAX's BLANK rule (0 / "" / 1899-12-30). On a relationship date column it also removes the other
+  date filters. AVERAGEX & co over SUMMARIZE / VALUES group by those columns, then combine the groups
+  (`extra` = the grouping columns after the first).
+- RANKX(ALL|ALLSELECTED(T[c]), [M], , DESC) and the Pareto `SUMX(TOPN(rank, ADDCOLUMNS(...)), ...)` become
+  `ir.OverRows`: windows over the visual's rows (the visual must group by T[c]), partitioned by its other columns.
+  `SUMX(TOPN(rank, ..., T[c] tie-break), ...)` is exact with ties: `_exact_layers` numbers the rows (ROW_NUMBER),
+  keeps a running total and self-joins on row number = rank. `_lift` keeps conditions in the final expression,
+  because T-SQL cannot select a comparison.
+- CTE joins use null-safe equality (`IS NOT DISTINCT FROM`, or `a = b OR both NULL` on T-SQL / Redshift / Oracle).
+  Never put an OR in a join condition on other dialects: it forces nested loops.
 - Workbook text is data: write cells through `_set`/`_sheet` (strips illegal characters, blocks formulas).
 - Python 3.10+, type hints, no new heavy dependencies without a reason.
 
@@ -54,6 +77,9 @@ as the project grows (decisions, conventions, gotchas).
 
 ## Roadmap / open items
 - Fine-grain the workbook layout with the team (it follows the Retail Analysis Sample Phase 1 plan).
-- Time intelligence (TOTALYTD, SAMEPERIODLASTYEAR, DATEADD) needs a date-table SQL pattern; today it is flagged.
+- Time intelligence is done for DATEADD (MONTH/QUARTER/YEAR), SAMEPERIODLASTYEAR, DATESxTD, TOTALxTD,
+  PREVIOUS/NEXT MONTH/QUARTER/YEAR and PARALLELPERIOD, both as CALCULATE filters and as iterator tables. It
+  needs a relationship on the date column and no two-way relationship to the date table. Still flagged: DAY
+  shifts, DATESBETWEEN / DATESINPERIOD, year-end arguments, and KEEPFILTERS around them.
 - Thin reports (live connection) have no model inside: export a .pbit or use the model's own .pbix.
 - Compare test-run results with Power BI's rendered visuals for sign-off.
