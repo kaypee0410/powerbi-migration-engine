@@ -309,7 +309,7 @@ def test_rolling_average_ignores_a_filter_on_the_iterated_column(model):
 
 
 def _ytd(model, dims, dax="AVERAGEX(DATESYTD(Calendar[Date]), [Total])", sales_days=None, names=("YTD Avg",),
-         cal_end=None, translated=True):
+         cal_end=None, translated=True, cal_start=None, filters=(), cross="Single", month_sort=None):
     """Calendar (Dec 2025 - Mar 2026, Year = YEAR([Date]) as a calculated column, Month a plain column) related to
     Sales[Day]; returns (plan, rows) of the measure by `dims` on SQLite."""
     from datetime import date, timedelta
@@ -317,12 +317,13 @@ def _ytd(model, dims, dax="AVERAGEX(DATESYTD(Calendar[Date]), [Total])", sales_d
     from pbi_insights.analyze.graph import RelGraph
     from pbi_insights.analyze.querygen import Dim, MeasureSpec, QueryBuilder, SortSpec
     model["tables"].append({"name": "Calendar", "hidden": False, "calculated": False})
-    model["columns"] += [{"table": "Calendar", "column": c, "data_type": t, "dax": x, "sort_by": None}
+    model["columns"] += [{"table": "Calendar", "column": c, "data_type": t, "dax": x,
+                          "sort_by": month_sort if c == "Month" else None}
                          for c, t, x in (("Date", "Date/time", None), ("Year", "Whole number", "YEAR([Date])"),
-                                         ("Month", "Whole number", None))]
+                                         ("Month", "Whole number", None), ("Order", "Whole number", None))]
     model["relationships"].append({"from_table": "Sales", "from_column": "Day", "to_table": "Calendar",
                                    "to_column": "Date", "from_cardinality": "many", "to_cardinality": "one",
-                                   "cross_filter": "Single", "active": True, "auto_date": False})
+                                   "cross_filter": cross, "active": True, "auto_date": False})
     model["measures"].append({"table": "Sales", "name": "YTD Avg", "dax": dax})
     graph = RelGraph(model["relationships"])
     tr = Translator(ModelIndex(model), graph)
@@ -333,19 +334,19 @@ def _ytd(model, dims, dax="AVERAGEX(DATESYTD(Calendar[Date]), [Total])", sales_d
         t = tr.measure(n)
         assert not t.reviews, t.reviews
         specs.append(MeasureSpec(n, "", t.ir))
-    ds = [Dim(tb, c, c) for tb, c in dims]
-    plan = QueryBuilder(graph, dialect="sqlite").build(ds, specs, [], [SortSpec("dim", d) for d in ds])
+    ds = [Dim(tb, c, c, sort_by=month_sort if (tb, c) == ("Calendar", "Month") else None) for tb, c in dims]
+    plan = QueryBuilder(graph, dialect="sqlite").build(ds, specs, list(filters), [SortSpec("dim", d) for d in ds])
     con = sqlite_with_data()
     days = sales_days or ["2026-01-15", "2026-02-10", "2026-02-20", "2026-03-05", "2025-12-01", "2026-03-20"]
     con.execute("DELETE FROM vw_sales")
     con.executemany("INSERT INTO vw_sales VALUES (?, ?, ?, ?)",
                     [(s, sc, a, f"{d} 00:00:00") for (s, sc, a), d in zip(conftest_sales(), days)])
-    con.execute("CREATE TABLE vw_calendar (Date TEXT, Year INTEGER, Month INTEGER)")
-    d, rows = date(2025, 12, 1), []
+    con.execute('CREATE TABLE vw_calendar (Date TEXT, Year INTEGER, Month INTEGER, "Order" INTEGER)')
+    d, rows = cal_start or date(2025, 12, 1), []
     while d <= (cal_end or date(2026, 3, 31)):
-        rows.append((f"{d} 00:00:00", d.year, d.month))
+        rows.append((f"{d} 00:00:00", d.year, d.month, d.month))
         d += timedelta(days=1)
-    con.executemany("INSERT INTO vw_calendar VALUES (?, ?, ?)", rows)
+    con.executemany("INSERT INTO vw_calendar VALUES (?, ?, ?, ?)", rows)
     return plan, [tuple(round(x, 6) if isinstance(x, float) else x for x in r) for r in con.execute(plan.sql).fetchall()]
 
 
@@ -528,3 +529,120 @@ def test_rankx_needs_review_when_it_cannot_be_a_window(model):
     # [Total] in the row is the added column or the measure [Total]: ambiguous
     t = _translate(model, **{k: v for k, v in extra.items() if k == "Clash"})
     assert any("same name as the measure" in r for r in t["Clash"].reviews)
+
+
+# ---- time intelligence as CALCULATE filters: the measure over the cell's shifted date range -------------------
+# monthly totals: Feb 2025 = 9, Dec 2025 = 7, Jan 2026 = 10, Feb 2026 = 25, Mar 2026 = 30 (81 in all)
+TI_DAYS = ["2026-01-15", "2026-02-10", "2026-02-20", "2026-03-05", "2025-12-01", "2025-02-20"]
+
+
+def _ti(model, dims, dax, names=("Total", "YTD Avg"), days=TI_DAYS, **kw):
+    from datetime import date
+    return _ytd(model, dims, dax=dax, sales_days=days, names=names, cal_start=date(2025, 1, 1), **kw)
+
+
+def test_dateadd_previous_month(model):
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")],
+                    "CALCULATE([Total], DATEADD(Calendar[Date], -1, MONTH))")
+    assert not plan.reviews, plan.reviews
+    assert [r for r in got if r[0] == 2026 or r[1] in (2, 3, 12)] == [
+        (2025, 2, 9.0, None), (2025, 3, None, 9.0), (2025, 12, 7.0, None), (2026, 1, 10.0, 7.0), (2026, 2, 25.0, 10.0),
+        (2026, 3, 30.0, 25.0)]
+
+
+def test_same_period_last_year_and_ytd(model):
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")],
+                    "CALCULATE([Total], SAMEPERIODLASTYEAR(Calendar[Date]))")
+    assert (2026, 2, 25.0, 9.0) in got and (2026, 3, 30.0, None) in got
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")], "TOTALYTD([Total], Calendar[Date])")
+    assert not plan.reviews, plan.reviews
+    assert [r for r in got if r[1] in (12,) or r[0] == 2026] == [
+        (2025, 12, 7.0, 16.0), (2026, 1, 10.0, 10.0), (2026, 2, 25.0, 35.0), (2026, 3, 30.0, 65.0)]
+
+
+def test_dateadd_runs_to_the_end_of_the_target_month(model):
+    # Feb 2026 ends on its last day, so +1 month is all of March, the 30th included
+    days = ["2026-01-15", "2026-02-10", "2026-02-20", "2026-03-05", "2025-12-01", "2026-03-30"]
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")],
+                    "CALCULATE([Total], DATEADD(Calendar[Date], 1, MONTH))", days=days)
+    assert (2026, 2, 25.0, 39.0) in got
+
+
+def test_time_intelligence_on_a_card_shifts_the_whole_calendar(model):
+    # no date on the visual: the cell's dates are the whole calendar (Jan 2025 - Mar 2026); a month back ends
+    # on 28 Feb 2026, so March 2026 (30) drops out: 81 - 30
+    plan, got = _ti(model, [], "CALCULATE([Total], DATEADD(Calendar[Date], -1, MONTH))", names=("YTD Avg",))
+    assert got == [(51.0,)]
+
+
+def test_time_intelligence_is_exact_for_distinct_counts(model):
+    # the measure is computed over the rows in range, not added up per date
+    plan, got = _ti(model, [("Calendar", "Year")],
+                    "CALCULATE(DISTINCTCOUNT(Sales[StoreID]), DATEADD(Calendar[Date], -1, YEAR))", names=("YTD Avg",))
+    assert got == [(2026, 1)]           # 2025 has stores 3 only (Feb and Dec 2025)
+
+
+LM = "CALCULATE([Total], DATEADD(Calendar[Date], -1, MONTH))"
+
+
+def test_dateadd_moves_each_date_not_the_range(model):
+    # by Month alone, March is March 2025 + March 2026: last month is Feb 2025 + Feb 2026 = 9 + 25 (not every
+    # month from Feb 2025 to Feb 2026)
+    plan, got = _ti(model, [("Calendar", "Month")], LM)
+    assert not plan.reviews, plan.reviews
+    rows = {r[0]: r[1:] for r in got}
+    assert rows[1] == (10.0, 7.0) and rows[2] == (34.0, 10.0) and rows[3] == (30.0, 34.0) and rows[12] == (7.0, None)
+
+
+def test_rows_with_only_last_month_are_kept(model):
+    # West sold 9 in Feb 2025 and nothing in Mar 2025: the March row still shows last month's 9
+    plan, got = _ti(model, [("Store", "Region"), ("Calendar", "Year"), ("Calendar", "Month")], LM)
+    assert ("West", 2025, 3, None, 9.0) in got
+
+
+def test_time_intelligence_cases_that_need_review(model):
+    for dax, words in (("CALCULATE([Total], KEEPFILTERS(DATEADD(Calendar[Date], -1, MONTH)))", "KEEPFILTERS"),
+                       ("CALCULATE([Total] + 0, DATEADD(Calendar[Date], -1, MONTH))", "not blank")):
+        t, _, _ = _ti(model, [], dax, translated=False)
+        assert any(words in r for r in t.reviews), (dax, t.reviews)
+        model["tables"] = [x for x in model["tables"] if x["name"] != "Calendar"]
+        model["columns"] = [x for x in model["columns"] if x["table"] != "Calendar"]
+        model["relationships"] = [x for x in model["relationships"] if x["to_table"] != "Calendar"]
+        model["measures"] = [x for x in model["measures"] if x["name"] != "YTD Avg"]
+    t, _, _ = _ti(model, [], LM, translated=False, cross="Both")
+    assert any("two-way" in r for r in t.reviews)
+
+
+def test_calculate_filter_next_to_dateadd_replaces_the_visual_filter(model):
+    # the visual is filtered to store 3, but the measure asks for store 1: Power BI shows store 1's last month
+    from pbi_insights.analyze.ir import Bin, Col, Lit
+    from pbi_insights.analyze.querygen import FilterSpec
+    store3 = FilterSpec("Sales", "StoreID", Bin("=", Col("Sales", "StoreID"), Lit(3)), "StoreID = 3")
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")],
+                    "CALCULATE([Total], DATEADD(Calendar[Date], -1, MONTH), Sales[StoreID] = 1)", filters=[store3])
+    assert (2026, 2, None, 10.0) in got and (2026, 3, None, 25.0) in got and (2025, 2, 9.0, None) in got
+
+
+def test_variable_from_outside_is_not_shifted(model):
+    plan, got = _ti(model, [("Calendar", "Year")],
+                    "VAR x = [Total] RETURN CALCULATE(x, DATEADD(Calendar[Date], -1, MONTH))")
+    assert got == [(2025, 16.0, 16.0), (2026, 65.0, 65.0)]
+
+
+def test_previousyear_works_from_the_last_date(model):
+    # a card over Jan 2025 - Mar 2026: the last date is in 2026, so the previous year is 2025 (9 + 7)
+    plan, got = _ti(model, [], "CALCULATE([Total], PREVIOUSYEAR(Calendar[Date]))", names=("YTD Avg",))
+    assert got == [(16.0,)]
+
+
+def test_filter_on_a_grouped_date_column_around_last_month_needs_review(model):
+    model["measures"].append({"table": "Sales", "name": "LM", "dax": LM})
+    plan, _ = _ti(model, [("Calendar", "Year")], "CALCULATE([LM], Calendar[Year] = 2026)")
+    assert any("groups by" in r for r in plan.reviews)
+
+
+
+def test_reserved_word_sort_column_is_quoted_in_every_cte(model):
+    # Month sorted by a column named Order (a reserved word): every CTE that carries it must quote it
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")], LM, month_sort="Order")
+    assert (2026, 3, 3, 30.0, 25.0) in got

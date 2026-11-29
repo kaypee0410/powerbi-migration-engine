@@ -166,6 +166,10 @@ class Renderer:
                 return res
             # a measure on its own has no visual cell: show the per-value measure and how it is combined
             inner = self.r(n.inner)
+            if n.func == "SET":
+                inner.add_comments([f" over the rows whose {n.col.table}[{n.col.column}] is in the visual cell's "
+                                    f"shifted date range: see the insight SQL "])
+                return inner
             e = exp.Count(this=inner) if n.func == "COUNT" else AGG_CLS[n.func](this=inner)
             e.add_comments([f" per value of {n.col.table}[{n.col.column}] in range for each visual cell "
                             f"(GROUP BY {n.col.column}, then a range join): see the insight SQL "])
@@ -219,6 +223,22 @@ class Renderer:
             res = _sqlite_date_fn(name, a)
             if res is not None:
                 return res
+        if name in ("EDATE", "EOMONTH") and len(a) == 2:
+            # DAX EDATE / EOMONTH: n months later, clamped to the end of a shorter month (every dialect's month
+            # arithmetic clamps the same way, except Oracle's ADD_MONTHS: see below)
+            if d == "oracle":
+                # ADD_MONTHS moves a month end to the target month's end (Sep 30 -> Aug 31); DAX keeps the day
+                # (Aug 30): the start of the month moved, plus the day, capped by ADD_MONTHS
+                start = exp.Anonymous(this="ADD_MONTHS", expressions=[
+                    exp.Anonymous(this="TRUNC", expressions=[a[0], literal("MM")]), a[1].copy()])
+                day = exp.Sub(this=exp.Extract(this=exp.var("DAY"), expression=a[0].copy()), expression=literal(1))
+                shifted = exp.Least(this=exp.Anonymous(this="ADD_MONTHS", expressions=[a[0].copy(), a[1].copy()]),
+                                    expressions=[exp.Add(this=start, expression=exp.Paren(this=day))])
+            else:
+                shifted = exp.DateAdd(this=a[0], expression=a[1], unit=exp.var("MONTH"))
+            if name == "EDATE":
+                return shifted
+            return exp.Anonymous(this="EOMONTH", expressions=a) if d == "tsql" else exp.LastDay(this=shifted)
         if name in ("YEAR", "MONTH", "DAY"):
             return {"YEAR": exp.Year, "MONTH": exp.Month, "DAY": exp.Day}[name](this=a[0])
         if name in ("QUARTER", "HOUR", "MINUTE", "SECOND", "WEEKDAY", "WEEKNUM"):

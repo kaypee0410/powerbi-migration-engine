@@ -36,6 +36,9 @@ as the project grows (decisions, conventions, gotchas).
   `AVERAGEX(FILTER(ALL(T[c]), T[c] >= MAX(T[c]) - 2 ...), CALCULATE(...))`) become `ir.OverValues`. In each insight
   the measure is grouped by the column in a `v<j>` CTE, and an `o<j>` CTE range-joins it to the cell's own
   `MAX(col)`. A VAR holding a table keeps its DAX (`TableVar`) and is expanded where a table is expected.
+- Time intelligence as a CALCULATE filter becomes `OverValues(func="SET")`: the measure over the fact rows whose
+  date is in the cell's shifted dates. DATEADD and SAMEPERIODLASTYEAR shift each date of the cell (the `d<j>` /
+  `s<j>` CTEs); the other functions use the cell's first or last date, as Microsoft's docs specify.
 - RANKX(ALL|ALLSELECTED(T[c]), [M], , DESC) and the Pareto `SUMX(TOPN(rank, ADDCOLUMNS(...)), ...)` become
   `ir.OverRows`: windows over the visual's rows (the visual must group by T[c]), partitioned by its other columns.
   A dense rank with a TOPN tie-break keeps its SQL but is flagged (exact only without ties).
@@ -67,7 +70,9 @@ as the project grows (decisions, conventions, gotchas).
 
 ## Roadmap / open items
 - Fine-grain the workbook layout with the team (it follows the Retail Analysis Sample Phase 1 plan).
-- Time intelligence: DATESYTD/QTD/MTD as an iterator's table is done (OverValues). TOTALYTD, SAMEPERIODLASTYEAR and
-  DATEADD still need a date-table SQL pattern and are flagged.
+- Time intelligence is done for DATEADD (MONTH/QUARTER/YEAR), SAMEPERIODLASTYEAR, DATESxTD, TOTALxTD,
+  PREVIOUS/NEXT MONTH/QUARTER/YEAR and PARALLELPERIOD, both as CALCULATE filters and as iterator tables. It
+  needs a relationship on the date column and no two-way relationship to the date table. Still flagged: DAY
+  shifts, DATESBETWEEN / DATESINPERIOD, year-end arguments, and KEEPFILTERS around them.
 - Thin reports (live connection) have no model inside: export a .pbit or use the model's own .pbix.
 - Compare test-run results with Power BI's rendered visuals for sign-off.

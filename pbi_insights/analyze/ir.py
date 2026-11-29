@@ -152,7 +152,8 @@ class OverValues:
     `cond` picks the values of `col` per visual cell: `col` stands for the value, its aggregates (MAX(col) ...)
     are the cell's own values. AVERAGEX & co skip blank results, so only values with data count.
     """
-    func: str                    # AVG SUM MIN MAX COUNT: how the per-value results combine
+    func: str                    # AVG SUM MIN MAX COUNT: how the per-value results combine; SET: `inner` over
+                                 # the rows whose `col` is in range (time intelligence, not per value)
     inner: object
     col: Col
     cond: object
@@ -161,6 +162,7 @@ class OverValues:
     note: str = ""
     unsure: tuple = ()           # tables whose other columns' filters Power BI may keep or remove per value
     safe: tuple = ()             # ((table, column), ...) on those tables whose filters give the same result anyway
+    shift: int | None = None     # SET only: DATEADD / SAMEPERIODLASTYEAR moves EACH of the cell's dates k months
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ from sqlglot import exp
 from .graph import RelGraph
 from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Lit, Null, OverRows, OverValues, Review, SafeDiv, Scalar, Un,
                  aggs_in, cols_in, map_aggs, reviews_in, walk)
-from .sqlrender import REAGG, Renderer, column, rows_window, literal, not_null, snake, table_ref
+from .sqlrender import REAGG, Renderer, column, ident, literal, not_null, rows_window, snake, table_ref
 
 DEFAULT_VIEW_PREFIX = "vw_"
 # dialects with a native null-safe equality (IS NOT DISTINCT FROM / IS / <=>)
@@ -499,19 +499,21 @@ class QueryBuilder:
         for inf in info.values():
             al(inf["table"])
         ctes, agg_cols = self._group_ctes(info, al, plan)
+        over_ctes, over_joins, over_cols = self._over_ctes(measures, dims, filters, ctes, agg_cols, al, plan)
         # base CTE: covers the most dimensions; prefer a plain aggregate (not a total), then a fact table
         base = max(ctes, key=lambda c: (len(c[2]["keys"]), c[2]["ignore"] is None, not self.graph.is_dimension(c[1]),
                                         -ctes.index(c)))
-        full = [c for c in ctes if dims and len(c[2]["keys"]) == len(dims)]
+        full = [c[0] for c in ctes if dims and len(c[2]["keys"]) == len(dims)]
+        full += [name for name, keys in over_joins if dims and len(keys) == len(dims) and all(d in keys for d in dims)]
+        rows_sel = None
         if (plan.over or plan.ranked) and len(full) > 1:
             # a rolling / to-date value can have a value on rows no other aggregate has (a month with no sales):
             # take the rows from every CTE grouped by all the visual's columns
             out_cols = [d.out for d in dims] + [d.sort_out for d in dims if d.sort_by]
-            union = None
-            for c in full:
-                part = exp.select(*[column(x, c[0]) for x in out_cols]).from_(exp.to_table(c[0]))
-                union = part if union is None else exp.union(union, part, distinct=True)
-            base = ("r0_rows", None, {"keys": list(dims), "ignore": None, "table": None}, union)
+            for name in full:
+                part = exp.select(*[column(x, name) for x in out_cols]).from_(exp.to_table(name))
+                rows_sel = part if rows_sel is None else exp.union(rows_sel, part, distinct=True)
+            base = ("r0_rows", None, {"keys": list(dims), "ignore": None, "table": None}, rows_sel)
             ctes.append(base)
         # columns no measure table reaches: Power BI repeats each measure value for every member, which is
         # a CROSS JOIN with that table's distinct values
@@ -531,7 +533,6 @@ class QueryBuilder:
         if missing:
             plan.reviews.append("dimensions " + ", ".join(f"{d.table}[{d.column}]" for d in missing)
                                 + " are not related to the measure tables: add a dimension scaffold")
-        over_ctes, over_joins, over_cols = self._over_ctes(measures, dims, filters, ctes, agg_cols, al, plan)
         over_src, unjoinable = {}, set()
         for name, keys in over_joins:
             srcs = [base[0] if d in base[2]["keys"] else member_of.get(d.table) for d in keys]
@@ -608,9 +609,12 @@ class QueryBuilder:
         if order:
             sel = sel.order_by(*order)
         for name, _, _, cte_sel in ctes:
-            sel = sel.with_(name, as_=cte_sel)
+            if cte_sel is not rows_sel:
+                sel = sel.with_(name, as_=cte_sel)
         for name, o_sel in over_ctes:
             sel = sel.with_(name, as_=o_sel)
+        if rows_sel is not None:
+            sel = sel.with_("r0_rows", as_=rows_sel)
         for name, _, m_sel in members:
             sel = sel.with_(name, as_=m_sel)
         plan.form = "multi-grain"
@@ -645,6 +649,11 @@ class QueryBuilder:
                                     f"mixes tables: check by hand")
                 continue
             a_name = homes.pop()
+            grouped = {(d.table, d.column) for d in dims}
+            if any(a.pred is not None and {(c.table, c.column) for c in cols_in(a.pred)} & grouped for a in anchors):
+                # CALCULATE([LM], D[Year] = 2026) by Year: the filter replaces the row's Year, the CTE does not
+                plan.reviews.append(f"a CALCULATE filter around a rolling / to-date value is on a column the visual "
+                                    f"groups by: every row should show the filtered value, check by hand")
             t, reach = ov.table, self._reach(ov.table)
             kept = [d for d in dims if d.table in reach and not ov.drop.covers(d.table, d.column)]
             flt = []
@@ -680,14 +689,25 @@ class QueryBuilder:
             vname, oname = f"v{j}_{snake(t)}", f"o{j}_{snake(t)}"
             vcols = [exp.alias_(column(d.column, al(d.table)), d.out) if d.out != d.column
                      else column(d.column, al(d.table)) for d in kept]
+            vcols += [exp.alias_(column(d.sort_by, al(d.table)), ident(d.sort_out)) for d in kept if d.sort_by]
             group = [column(d.column, al(d.table)) for d in kept] + [column(ov.col.column, al(ov.col.table))]
-            vcols += [exp.alias_(column(ov.col.column, al(ov.col.table)), "ov_value"),
-                      exp.alias_(rnd.r(ov.inner), "ov_x")]
+            group += [column(d.sort_by, al(d.table)) for d in kept if d.sort_by]
+            vcols.append(exp.alias_(column(ov.col.column, al(ov.col.table)), "ov_value"))
+            row_cols = {}
+            if ov.func == "SET":
+                # time intelligence: the rows themselves (with the columns the measure reads), so any measure
+                # (distinct counts, ratios) is computed over exactly the rows in the cell's date range
+                for c in cols_in(ov.inner):
+                    row_cols.setdefault((c.table, c.column), f"c{len(row_cols) + 1}")
+                vcols += [exp.alias_(column(c, al(tb)), name) for (tb, c), name in row_cols.items()]
+            else:
+                vcols.append(exp.alias_(rnd.r(ov.inner), "ov_x"))
             vsel = self._from(exp.select(*vcols), t, needed, al, plan)
             where = self._and([rnd.r(f.ir) for f in flt])
             if where is not None:
                 vsel = vsel.where(where)
-            vsel = vsel.group_by(*group)
+            if ov.func != "SET":
+                vsel = vsel.group_by(*group)
             a_keys = keys_of[a_name]
             shared = [d for d in kept if d in a_keys]
             v_only = [d for d in kept if d not in a_keys]
@@ -698,20 +718,75 @@ class QueryBuilder:
                             if repr(a) in agg_cols else None)
             on = self._and([self._key_eq(column(d.out, a_name), column(d.out, vname)) for d in shared]
                            + [crnd.r(ov.cond)])
-            x = column("ov_x", vname)
-            combined = exp.Count(this=x) if ov.func == "COUNT" else {"SUM": exp.Sum, "AVG": exp.Avg, "MIN": exp.Min,
-                                                                     "MAX": exp.Max, "MEDIAN": exp.Median}[ov.func](this=x)
-            okeys = [column(d.out, a_name) for d in a_keys] + [column(d.out, vname) for d in v_only]
-            osel = exp.select(*okeys, exp.alias_(combined, "ov_result")).from_(exp.to_table(a_name)) \
-                .join(exp.to_table(vname), on=on)
-            if okeys:
-                osel = osel.group_by(*[k.copy() for k in okeys])
-            out += [(vname, vsel), (oname, osel)]
+            if ov.func == "SET":
+                combined = Renderer(self.dialect, col_fn=lambda c, rc=row_cols, vname=vname:
+                                    column(rc[(c.table, c.column)], vname)).r(ov.inner)
+            else:
+                x = column("ov_x", vname)
+                combined = exp.Count(this=x) if ov.func == "COUNT" else {
+                    "SUM": exp.Sum, "AVG": exp.Avg, "MIN": exp.Min, "MAX": exp.Max, "MEDIAN": exp.Median}[ov.func](this=x)
+            def okeys_of(src):
+                return ([column(d.out, src) for d in a_keys] + [column(d.sort_out, src) for d in a_keys if d.sort_by]
+                        + [column(d.out, vname) for d in v_only] + [column(d.sort_out, vname) for d in v_only if d.sort_by])
+            if ov.func == "SET" and ov.shift is not None:
+                # DATEADD moves EACH date of the cell (not the range from the first to the last date):
+                #   d<j>: the cell's dates;  s<j>: each moved k months (a month end: to the end of the target
+                #   month), DISTINCT so two dates landing on the same day count once;  o<j>: the rows on them
+                dt, dc, k = ov.col.table, ov.col.column, ov.shift
+                dname, sname = f"d{j}_{snake(dt)}", f"s{j}_{snake(dt)}"
+                a_inf = next(inf for name, _, inf, _ in ctes if name == a_name)
+                cell_pred = anchors[0].pred
+                key_cols = [(d.column, d.out, d.table) for d in a_keys] + \
+                    [(d.sort_by, d.sort_out, d.table) for d in a_keys if d.sort_by]
+                dneeded = ({tb for _, _, tb in key_cols} | {c.table for f in a_inf["filters"] for c in cols_in(f.ir)}
+                           | {c.table for c in cols_in(cell_pred)}) & self._reach(dt)
+                dsel = self._from(exp.select(*[exp.alias_(column(c, al(tb)), ident(o)) for c, o, tb in key_cols],
+                                             exp.alias_(column(dc, al(dt)), "cell_date")).distinct(),
+                                  dt, dneeded, al, plan)
+                dwhere = self._and([rnd.r(f.ir) for f in a_inf["filters"]]
+                                   + ([rnd.r(cell_pred)] if cell_pred is not None else []))
+                if dwhere is not None:
+                    dsel = dsel.where(dwhere)
+                drnd = Renderer(self.dialect, col_fn=lambda c, dname=dname: column(c.column, dname))
+                cell = Col(dname, "cell_date")
+                outs = [o for _, o, _ in key_cols]
+                moved = exp.select(*[column(o, dname) for o in outs],
+                                   exp.alias_(drnd.r(Fn("EDATE", (cell, Lit(k)))), "shifted")).from_(exp.to_table(dname))
+                rest = exp.And(this=exp.And(this=exp.EQ(this=column("cell_date", dname),
+                                                        expression=drnd.r(Fn("EOMONTH", (cell, Lit(0))))),
+                                            expression=exp.GT(this=column(dc, "dt_all"),
+                                                              expression=drnd.r(Fn("EDATE", (cell, Lit(k)))))),
+                               expression=exp.LTE(this=column(dc, "dt_all"),
+                                                  expression=drnd.r(Fn("EOMONTH", (cell, Lit(k))))))
+                month_end = exp.select(*[column(o, dname) for o in outs],
+                                       exp.alias_(column(dc, "dt_all"), "shifted")).from_(exp.to_table(dname)) \
+                    .join(table_ref(self.naming.view(dt), "dt_all"), on=rest)
+                ssel = exp.union(moved, month_end, distinct=True)
+                on = self._and([exp.EQ(this=column("ov_value", vname), expression=column("shifted", sname))]
+                               + [self._key_eq(column(d.out, sname), column(d.out, vname)) for d in shared])
+                okeys = okeys_of(sname)
+                osel = exp.select(*okeys, exp.alias_(combined, "ov_result")).from_(exp.to_table(sname)) \
+                    .join(exp.to_table(vname), on=on)
+                if okeys:
+                    osel = osel.group_by(*[x.copy() for x in okeys])
+                out += [(dname, dsel), (sname, ssel), (vname, vsel), (oname, osel)]
+            else:
+                okeys = okeys_of(a_name)
+                osel = exp.select(*okeys, exp.alias_(combined, "ov_result")).from_(exp.to_table(a_name)) \
+                    .join(exp.to_table(vname), on=on)
+                if okeys:
+                    osel = osel.group_by(*[x.copy() for x in okeys])
+                out += [(vname, vsel), (oname, osel)]
             joins.append((oname, list(a_keys) + v_only))
             cols[repr(ov)] = (oname, "ov_result")
-            plan.notes.append(f"{oname}: for each row, the values of {ov.col.table}[{ov.col.column}] in range (from "
-                              f"{vname}, grouped by {ov.col.column} without filters on {ov.drop.fields()}), combined "
-                              f"with {ov.func}.")
+            if ov.func == "SET":
+                plan.notes.append(f"{oname}: for each row, the measure over the {t} rows of {vname} whose "
+                                  f"{ov.col.table}[{ov.col.column}] is in the row's shifted date range (without "
+                                  f"filters on {ov.drop.fields()}).")
+            else:
+                plan.notes.append(f"{oname}: for each row, the values of {ov.col.table}[{ov.col.column}] in range "
+                                  f"(from {vname}, grouped by {ov.col.column} without filters on "
+                                  f"{ov.drop.fields()}), combined with {ov.func}.")
         return out, joins, cols
 
     # ---- no measures: distinct list (slicers) -------------------------------------------------------------

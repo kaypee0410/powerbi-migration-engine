@@ -618,14 +618,18 @@ class Translator:
             unit = a[2][1] if len(a) > 2 and a[2][0] in ("name", "str") else "DAY"
             return Fn("DATEDIFF", (Lit(str(unit).upper()), self.tr(a[0], ctx), self.tr(a[1], ctx)))
         if name in SIMPLE_SCALAR:
-            if name in ("WEEKDAY", "WEEKNUM", "EOMONTH", "EDATE"):
+            if name in ("WEEKDAY", "WEEKNUM"):
                 self.note(f"{name} has dialect-specific SQL: check the generated function.")
             return Fn(SIMPLE_SCALAR[name], tuple(self.tr(x, ctx) for x in a))
         if name == "CONTAINSSTRING" and len(a) == 2:
             return Fn("LIKE_CONTAINS", (self.tr(a[0], ctx), self.tr(a[1], ctx)))
+        if name in ("TOTALYTD", "TOTALQTD", "TOTALMTD"):
+            if len(a) != 2:
+                return self.review(f"{name} with a filter or year-end argument: check by hand")
+            return self.calculate([a[0], ("func", "DATES" + name[5:], [a[1]])], ctx)
         if name in TIME_INTEL:
             self.pattern("Time intelligence")
-            return self.review(f"time intelligence ({name}): needs a date-offset join to a date table")
+            return self.review(f"time intelligence ({name}) used as a value: check by hand")
         if name in FILTER_MODIFIERS:
             return self.review(f"{name} used as a value")
         return self.review(f"{name} is not translated automatically")
@@ -715,7 +719,7 @@ class Translator:
         # Filters of THIS CALCULATE intersect with each other. Boolean filters ("pred") replace outer filters
         # (visual or an outer CALCULATE) on the same columns; KEEPFILTERS and FILTER(T, ...) ("keep", "table")
         # never replace anything: FILTER(T, ...) is evaluated inside the outer filters, so it intersects.
-        new, kept, table_filter, ignore, tables = None, None, False, None, []
+        new, kept, table_filter, ignore, tables, period = None, None, False, None, [], None
         pctx = replace(ctx, mode="row", any_table=True)
         for f in filters:
             f = self.table_node(f, ctx)
@@ -742,6 +746,10 @@ class Translator:
                 else:
                     kept = and_(kept, payload)
                     table_filter = table_filter or kind == "table"
+            elif kind == "period":
+                if period is not None:
+                    return self.review("two time-intelligence filters in one CALCULATE: check by hand")
+                period = payload
             elif kind == "all":
                 checked = self.row_pred(payload[1])
                 if isinstance(checked, Review):
@@ -756,6 +764,11 @@ class Translator:
             # FILTER(T, ...) carries the outer filter on a column that a sibling boolean filter replaces
             return self.review("FILTER(table, ...) next to a filter that replaces an outer filter on the same "
                                "column: the FILTER keeps the outer filter, check the result by hand")
+        if period is not None:
+            if ignore is not None or independent or table_filter:
+                return self.review("a time-intelligence filter next to ALL / FILTER(table) in one CALCULATE: "
+                                   "check by hand")
+            return self.period_filter(expr, ctx, period, new, kept, tables)
         if ignore is not None:
             return self.removed_filters(expr, ctx, ignore, new, kept, independent, table_filter, tables)
         pred = and_(override(ctx.pred, new, keep=[c for c, _ in ctx.table_preds]), kept)
@@ -1103,6 +1116,150 @@ class Translator:
                 return expr[1].lower()
         return None
 
+    def period_filter(self, expr, ctx: _Ctx, period, new, kept, tables):
+        """CALCULATE(expr, DATEADD / SAMEPERIODLASTYEAR / DATESxTD / PREVIOUSx / NEXTx / PARALLELPERIOD(D[Date] ...)).
+
+        DAX shifts the dates of the visual cell, which must be contiguous: [lo, hi] = [MIN(D[Date]), MAX(D[Date])]
+        with the cell's filters. The new dates are a range computed from lo and hi; filtering the date column of a
+        relationship removes every other filter on the date table. In SQL: the measure over the rows whose date is
+        in that range (OverValues with func SET), one range per visual cell."""
+        fname, args = period
+        if expr[0] == "name":
+            entry = ctx.var(expr[1])
+            if entry is not None and not isinstance(entry[0], TableVar):
+                return entry[0]             # a VAR is evaluated where it is defined: the filter does not change it
+        col = self.column_arg(args[0], ctx) if args else None
+        if not col:
+            return self.review(f"{fname} over an expression: check by hand")
+        dt, dc = col
+        if not self.graph or not any(p == dt and pc == dc for edges in self.graph.parents.values() for p, _, pc in edges):
+            return self.review(f"{fname}({dt}[{dc}]): no relationship uses that date column, so Power BI keeps the other "
+                               f"filters on {dt}; check by hand")
+        if any(dt in (r.get("from_table"), r.get("to_table")) for r in self.graph.both_direction):
+            # a fact slicer then narrows the cell's dates too, which the SQL's cell dates do not follow
+            return self.review(f"{fname}: {dt} has a two-way relationship, so other filters narrow its dates; "
+                               f"check by hand")
+        reach = set(self.expanded(dt))
+        anchor_pred = None
+        for c in conjuncts(ctx.pred):
+            if {x.table for x in cols_in(c)} <= reach:
+                anchor_pred = and_(anchor_pred, c)
+        lo = Agg("MIN", Col(dt, dc), dt, False, anchor_pred)
+        hi = Agg("MAX", Col(dt, dc), dt, False, anchor_pred)
+
+        def date(y, m, d):
+            return Fn("DATE", (y, m, d))
+
+        def year(x):
+            return Fn("YEAR", (x,))
+
+        def month(x):
+            return Fn("MONTH", (x,))
+
+        def edate(x, n):
+            return Fn("EDATE", (x, Lit(n)))
+
+        def eom(x, n=0):
+            return Fn("EOMONTH", (x, Lit(n)))
+
+        def quarter_start(x):
+            return date(year(x), Bin("+", Bin("*", Bin("-", Fn("QUARTER", (x,)), Lit(1)), Lit(3)), Lit(1)), Lit(1))
+
+        def period_start(x, unit):
+            return {"MONTH": date(year(x), month(x), Lit(1)), "QUARTER": quarter_start(x),
+                    "YEAR": date(year(x), Lit(1), Lit(1))}[unit]
+
+        def period_end(x, unit):
+            return {"MONTH": eom(x), "QUARTER": eom(quarter_start(x), 2), "YEAR": date(year(x), Lit(12), Lit(31))}[unit]
+
+        def months(n, unit):
+            return n * {"MONTH": 1, "QUARTER": 3, "YEAR": 12}[unit]
+
+        def unit_arg(n):
+            return n[1].upper() if n[0] == "name" and n[1].upper() in ("MONTH", "QUARTER", "YEAR") else None
+
+        def int_arg(n):
+            if n[0] == "num" and float(n[1]).is_integer():
+                return int(n[1])
+            if n[0] == "neg" and n[1][0] == "num" and float(n[1][1]).is_integer():
+                return -int(n[1][1])
+            return None
+
+        if fname in ("DATEADD", "SAMEPERIODLASTYEAR"):
+            if fname == "DATEADD":
+                n, unit = (int_arg(args[1]), unit_arg(args[2])) if len(args) == 3 else (None, None)
+            else:
+                n, unit = (-1, "YEAR") if len(args) == 1 else (None, None)
+            if n is None or unit is None:
+                return self.review(f"{fname} with a DAY interval or a computed shift: check by hand")
+            k = months(n, unit)
+            # DATEADD moves EACH date k months (clamped to a shorter month), a month end to the whole rest of the
+            # target month. The range below only gives the cell's dates (rows); the SQL shifts date by date
+            start = edate(lo, k)
+            end = Case(((Bin("=", hi, eom(hi)), eom(hi, k)),), edate(hi, k))
+            shift = k
+            what = f"each of the cell's dates moved {n} {unit.lower()}{'s' if abs(n) != 1 else ''}"
+        elif fname in PERIOD_TO_DATE:
+            shift = None
+            if len(args) != 1:
+                return self.review(f"{fname} with a year-end date: check by hand")
+            unit = PERIOD_TO_DATE[fname].upper()
+            start, end = period_start(hi, unit), hi
+            what = f"the {unit.lower()} to date of the cell's last date"
+        elif fname in ("PREVIOUSMONTH", "PREVIOUSQUARTER", "PREVIOUSYEAR", "NEXTMONTH", "NEXTQUARTER", "NEXTYEAR"):
+            if len(args) != 1:
+                return self.review(f"{fname} with a year-end date: check by hand")
+            shift = None
+            unit = fname.replace("PREVIOUS", "").replace("NEXT", "")
+            prev = fname.startswith("PREVIOUS")
+            # Microsoft's docs: PREVIOUSYEAR works from the last date of the cell, the others from the first
+            from_last = fname == "PREVIOUSYEAR"
+            base = hi if from_last else lo
+            x = edate(base, -months(1, unit) if prev else months(1, unit))
+            start, end = period_start(x, unit), period_end(x, unit)
+            what = (f"the {'previous' if prev else 'next'} {unit.lower()} of the cell's "
+                    f"{'last' if from_last else 'first'} date")
+        elif fname == "PARALLELPERIOD":
+            n, unit = (int_arg(args[1]), unit_arg(args[2])) if len(args) == 3 else (None, None)
+            if n is None or unit is None:
+                return self.review("PARALLELPERIOD with a computed shift: check by hand")
+            shift = None
+            k = months(n, unit)
+            start, end = period_start(edate(lo, k), unit), period_end(edate(hi, k), unit)
+            what = f"the whole {unit.lower()}s {n} {unit.lower()}{'s' if abs(n) != 1 else ''} away from the cell's"
+        else:
+            return self.review(f"time intelligence ({fname}): check by hand")
+        cond = Bin("AND", Bin(">=", Col(dt, dc), start), Bin("<=", Col(dt, dc), end))
+        # the date table goes; the boolean filters of this CALCULATE replace the visual's filters on their columns
+        drop = Ignore(cols=tuple(sorted({(c.table, c.column) for c in cols_in(new)})), tables=tuple(sorted(reach)))
+        stripped = self.strip_filters(ctx, drop)
+        if isinstance(stripped, Review):
+            return stripped
+        if any(dt in self.expanded(t2) for _, t2 in stripped[1]):
+            return self.review(f"{fname} under a FILTER(table, ...) on a table that filters {dt}: check by hand")
+        pred = and_(override(stripped[0], new, keep=[c for c, _ in stripped[1]]), kept)
+        inner = self.tr(expr, replace(ctx, pred=pred, table_preds=stripped[1] + tuple(tables)))
+        if reviews_in(inner):
+            return inner
+        aggs = aggs_in(inner, into_scalar=True)
+        agg_tables = {x.table for x in aggs}
+        if not aggs or len(agg_tables) != 1 or any(isinstance(x, (Scalar, OverValues, OverRows)) for x in walk(inner)) \
+                or any(x.ignore is not None for x in aggs):
+            return self.review(f"{fname} around a measure that mixes tables, totals or other time intelligence: "
+                               f"check by hand")
+        table = agg_tables.pop()
+        if dt not in self.expanded(table):
+            return self.review(f"{fname} over {dt}[{dc}], which does not filter {table}: check by hand")
+        if not _blank_when_empty(inner):
+            # cells with no rows in range would show a value (0) in DAX; the SQL has no row for them
+            return self.review(f"{fname} around a measure that is not blank where there is no data (+ 0, COALESCE "
+                               f"...): check by hand")
+        self.pattern("Time intelligence")
+        note = (f"{fname} becomes a set of dates per visual cell ({what}): each insight's SQL computes the measure "
+                f"over the {table} rows whose {dt}[{dc}] is in that set, without the other filters on {dt}.")
+        self.note(note)
+        return OverValues("SET", inner, Col(dt, dc), cond, drop, table, note, shift=shift)
+
     def expanded(self, table: str) -> list[str]:
         """A table and every table it looks up (many -> one): the columns whose filters reach its rows."""
         return [table] + (list(self.graph.reachable(table)) if self.graph else [])
@@ -1209,6 +1366,9 @@ class Translator:
                     return "keep", payload[1]
                 if kind == "remove":
                     return "review", f"KEEPFILTERS({payload[0]}(...)): check by hand"
+                if kind == "period":
+                    # the shifted dates would intersect with the cell's own dates: check by hand
+                    return "review", f"KEEPFILTERS({payload[0]}(...)): check by hand"
                 return kind, payload
             if name in FILTER_MODIFIERS:
                 return "remove", (name, a, pctx)
@@ -1216,7 +1376,7 @@ class Translator:
                 return "review", f"{name} changes how tables relate: build the join explicitly"
             if name in TIME_INTEL:
                 self.pattern("Time intelligence")
-                return "review", f"time intelligence ({name}): needs a date-offset join to a date table"
+                return "period", (name, a)
             if name in ("VALUES", "DISTINCT", "SUMMARIZE", "CALCULATETABLE", "TOPN", "DATATABLE"):
                 return "review", f"{name}(...) as a filter table"
         if f[0] in ("table", "name") and self.table_arg(f):
@@ -1234,7 +1394,7 @@ def _blank_when_empty(ir) -> bool:
     if isinstance(ir, Agg) or isinstance(ir, Null):
         return True
     if isinstance(ir, OverValues):          # combines only the values with data: none -> blank
-        return ir.func != "COUNT"
+        return _blank_when_empty(ir.inner) if ir.func == "SET" else ir.func != "COUNT"
     if isinstance(ir, SafeDiv):
         return _blank_when_empty(ir.num) and (ir.alt is None or _blank_when_empty(ir.alt))
     if isinstance(ir, BlankArith):
