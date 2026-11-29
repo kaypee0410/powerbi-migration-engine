@@ -163,6 +163,7 @@ class OverValues:
     unsure: tuple = ()           # tables whose other columns' filters Power BI may keep or remove per value
     safe: tuple = ()             # ((table, column), ...) on those tables whose filters give the same result anyway
     shift: int | None = None     # SET only: DATEADD / SAMEPERIODLASTYEAR moves EACH of the cell's dates k months
+    extra: tuple = ()            # more grouping columns besides `col` (SUMMARIZE(T, c1, c2) iterates (c1, c2))
 
 
 @dataclass(frozen=True)

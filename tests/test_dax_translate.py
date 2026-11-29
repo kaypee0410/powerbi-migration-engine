@@ -67,7 +67,9 @@ def test_aggregate_inside_a_filter_condition_needs_review(model):
                       "Above Avg Rows": "COUNTROWS(FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])))",
                       "Above Avg Sum": "SUMX(FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])), Sales[Amount])",
                       "Boolean Max": "CALCULATE([Total], Sales[Amount] >= MAX(Sales[Amount]))"})
-    for name in ("From Selected Day", "Above Avg Rows", "Above Avg Sum", "Boolean Max"):
+    # "Boolean Max" (a boolean CALCULATE filter) is a filter with a value of the visual cell: translated, see
+    # test_querygen.py::test_filter_with_a_value_from_the_cell
+    for name in ("From Selected Day", "Above Avg Rows", "Above Avg Sum"):
         t, s = sql(model, name)
         assert t.status == "Needs review", name
         assert any("filter condition" in r for r in t.reviews), name

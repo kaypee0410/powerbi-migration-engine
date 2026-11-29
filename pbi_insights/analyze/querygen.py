@@ -254,7 +254,8 @@ class QueryBuilder:
                 if a not in groups[key]:
                     groups[key].append(a)
         plan.agg_tables = list(dict.fromkeys(t for t, _ in groups))
-        if not groups:
+        has_over = any(isinstance(x, OverValues) for m in measures for x in walk(m.ir))
+        if not groups and not has_over:
             return self._constant(dims, measures, filters, sorts, plan)
         info = {}
         for key, aggs in groups.items():
@@ -502,11 +503,17 @@ class QueryBuilder:
         over_ctes, over_joins, over_cols = self._over_ctes(measures, dims, filters, ctes, agg_cols, al, plan)
         # base CTE: covers the most dimensions; prefer a plain aggregate (not a total), then a fact table
         base = max(ctes, key=lambda c: (len(c[2]["keys"]), c[2]["ignore"] is None, not self.graph.is_dimension(c[1]),
-                                        -ctes.index(c)))
+                                        -ctes.index(c))) if ctes else None
         full = [c[0] for c in ctes if dims and len(c[2]["keys"]) == len(dims)]
         full += [name for name, keys in over_joins if dims and len(keys) == len(dims) and all(d in keys for d in dims)]
         rows_sel = None
-        if (plan.over or plan.ranked) and len(full) > 1:
+        if base is None and not dims and over_joins:
+            # a card whose only values are per-value CTEs: one row, from the first of them
+            base = (over_joins[0][0], None, {"keys": [], "ignore": None, "table": None}, None)
+        elif base is None and not full:
+            plan.reviews.append("the visual's columns do not reach the per-value measures: check by hand")
+            return plan
+        if (plan.over or plan.ranked) and (len(full) > 1 or base is None):
             # a rolling / to-date value can have a value on rows no other aggregate has (a month with no sales):
             # take the rows from every CTE grouped by all the visual's columns
             out_cols = [d.out for d in dims] + [d.sort_out for d in dims if d.sort_by]
@@ -585,7 +592,7 @@ class QueryBuilder:
             else:
                 sel = sel.join(exp.to_table(name), join_type="cross")
         for name, _ in over_joins:
-            if name in unjoinable:
+            if name in unjoinable or name == base[0]:
                 continue
             if over_src[name]:
                 on = self._and([self._key_eq(column(d.out, src), column(d.out, name)) for d, src in over_src[name]])
@@ -642,13 +649,14 @@ class QueryBuilder:
         keys_of = {name: inf["keys"] for name, _, inf, _ in ctes}
         out, joins, cols = [], [], {}
         for j, ov in enumerate(overs.values(), start=1):
-            anchors = aggs_in(ov.cond)
+            anchors = aggs_in(ov.cond) if ov.cond is not None else []
             homes = {agg_cols[repr(a)][0] for a in anchors if repr(a) in agg_cols}
-            if not anchors or len(homes) != 1 or any(repr(a) not in agg_cols for a in anchors):
+            if anchors and (len(homes) != 1 or any(repr(a) not in agg_cols for a in anchors)):
                 plan.reviews.append(f"the range of a rolling / to-date value over {ov.col.table}[{ov.col.column}] "
                                     f"mixes tables: check by hand")
                 continue
-            a_name = homes.pop()
+            a_name = homes.pop() if homes else None
+            cond_cols = _row_level_cols(ov.cond)
             grouped = {(d.table, d.column) for d in dims}
             if any(a.pred is not None and {(c.table, c.column) for c in cols_in(a.pred)} & grouped for a in anchors):
                 # CALCULATE([LM], D[Year] = 2026) by Year: the filter replaces the row's Year, the CTE does not
@@ -668,7 +676,8 @@ class QueryBuilder:
                     plan.reviews.append(f"filter {f.text} is only partly replaced by the values of "
                                         f"{ov.col.table}[{ov.col.column}]: check by hand")
             needed = ({d.table for d in kept} | {c.table for f in flt for c in cols_in(f.ir)}
-                      | {c.table for c in cols_in(ov.inner)} | {ov.col.table}) & reach
+                      | {c.table for c in cols_in(ov.inner)} | {ov.col.table} | {c.table for c in ov.extra}
+                      | {c.table for c in cond_cols}) & reach
             for d in dims:
                 if ov.drop.covers(d.table, d.column) and d.sort_by and not ov.drop.covers(d.table, d.sort_by):
                     plan.reviews.append(f"{d.table}[{d.column}] is sorted by {d.sort_by}: Power BI also groups by "
@@ -693,14 +702,20 @@ class QueryBuilder:
             group = [column(d.column, al(d.table)) for d in kept] + [column(ov.col.column, al(ov.col.table))]
             group += [column(d.sort_by, al(d.table)) for d in kept if d.sort_by]
             vcols.append(exp.alias_(column(ov.col.column, al(ov.col.table)), "ov_value"))
+            extra_of = {(c.table, c.column): f"ov_e{i}" for i, c in enumerate(ov.extra, start=1)}
+            vcols += [exp.alias_(column(c.column, al(c.table)), extra_of[(c.table, c.column)]) for c in ov.extra]
+            group += [column(c.column, al(c.table)) for c in ov.extra]
             row_cols = {}
             if ov.func == "SET":
-                # time intelligence: the rows themselves (with the columns the measure reads), so any measure
-                # (distinct counts, ratios) is computed over exactly the rows in the cell's date range
-                for c in cols_in(ov.inner):
+                # the rows themselves (with the columns the measure and the condition read), so any measure
+                # (distinct counts, ratios) is computed over exactly the rows that match the cell
+                for c in list(cols_in(ov.inner)) + [c for c in cond_cols if c != ov.col]:
                     row_cols.setdefault((c.table, c.column), f"c{len(row_cols) + 1}")
                 vcols += [exp.alias_(column(c, al(tb)), name) for (tb, c), name in row_cols.items()]
             else:
+                if any(c != ov.col and (c.table, c.column) not in extra_of for c in cond_cols):
+                    plan.reviews.append(f"the condition of a per-value measure over {ov.col.table}[{ov.col.column}] "
+                                        f"reads other columns: check by hand")
                 vcols.append(exp.alias_(rnd.r(ov.inner), "ov_x"))
             vsel = self._from(exp.select(*vcols), t, needed, al, plan)
             where = self._and([rnd.r(f.ir) for f in flt])
@@ -708,16 +723,24 @@ class QueryBuilder:
                 vsel = vsel.where(where)
             if ov.func != "SET":
                 vsel = vsel.group_by(*group)
-            a_keys = keys_of[a_name]
+            a_keys = keys_of[a_name] if a_name else []
             shared = [d for d in kept if d in a_keys]
             v_only = [d for d in kept if d not in a_keys]
-            crnd = Renderer(self.dialect,
-                            col_fn=lambda c, ov=ov, vname=vname: column("ov_value", vname) if c == ov.col
-                            else column(c.column, al(c.table)),
+
+            def v_col(c, ov=ov, vname=vname, extra_of=extra_of, row_cols=row_cols):
+                if c == ov.col:
+                    return column("ov_value", vname)
+                key = (c.table, c.column)
+                if key in extra_of:
+                    return column(extra_of[key], vname)
+                if key in row_cols:
+                    return column(row_cols[key], vname)
+                return column(c.column, al(c.table))
+            crnd = Renderer(self.dialect, col_fn=v_col,
                             agg_fn=lambda a, a_name=a_name: column(agg_cols[repr(a)][1], a_name)
                             if repr(a) in agg_cols else None)
             on = self._and([self._key_eq(column(d.out, a_name), column(d.out, vname)) for d in shared]
-                           + [crnd.r(ov.cond)])
+                           + ([crnd.r(ov.cond)] if ov.cond is not None else []))
             if ov.func == "SET":
                 combined = Renderer(self.dialect, col_fn=lambda c, rc=row_cols, vname=vname:
                                     column(rc[(c.table, c.column)], vname)).r(ov.inner)
@@ -728,7 +751,16 @@ class QueryBuilder:
             def okeys_of(src):
                 return ([column(d.out, src) for d in a_keys] + [column(d.sort_out, src) for d in a_keys if d.sort_by]
                         + [column(d.out, vname) for d in v_only] + [column(d.sort_out, vname) for d in v_only if d.sort_by])
-            if ov.func == "SET" and ov.shift is not None:
+            if a_name is None:
+                # no value of the cell picks the values: each row combines its own groups (SUMMARIZE / VALUES)
+                okeys = okeys_of(vname)
+                osel = exp.select(*okeys, exp.alias_(combined, "ov_result")).from_(exp.to_table(vname))
+                if ov.cond is not None:
+                    osel = osel.where(crnd.r(ov.cond))
+                if okeys:
+                    osel = osel.group_by(*[x.copy() for x in okeys])
+                out += [(vname, vsel), (oname, osel)]
+            elif ov.func == "SET" and ov.shift is not None:
                 # DATEADD moves EACH date of the cell (not the range from the first to the last date):
                 #   d<j>: the cell's dates;  s<j>: each moved k months (a month end: to the end of the target
                 #   month), DISTINCT so two dates landing on the same day count once;  o<j>: the rows on them
@@ -881,6 +913,19 @@ def can_be_null(n) -> bool:
     if isinstance(n, Scalar):
         return can_be_null(n.expr)
     return True
+
+
+def _row_level_cols(ir) -> list:
+    """Columns read row by row (outside aggregates and separate values)."""
+    if ir is None or isinstance(ir, (Agg, Scalar, OverValues, OverRows)):
+        return []
+    if isinstance(ir, Col):
+        return [ir]
+    from .ir import children
+    out = []
+    for c in children(ir):
+        out += [x for x in _row_level_cols(c) if x not in out]
+    return out
 
 
 def _total_without_data(n) -> bool:

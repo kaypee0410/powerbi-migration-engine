@@ -39,6 +39,11 @@ as the project grows (decisions, conventions, gotchas).
 - Time intelligence as a CALCULATE filter becomes `OverValues(func="SET")`: the measure over the fact rows whose
   date is in the cell's shifted dates. DATEADD and SAMEPERIODLASTYEAR shift each date of the cell (the `d<j>` /
   `s<j>` CTEs); the other functions use the cell's first or last date, as Microsoft's docs specify.
+- A boolean CALCULATE filter whose value comes from the visual cell (`T[c] = SELECTEDVALUE(P[x])`,
+  `T[c] <= MAX(T[c])`) becomes `OverValues(func="SET")`. Its condition joins the fact rows to the cell's
+  aggregates, with DAX's BLANK rule (0 / "" / 1899-12-30). On a relationship date column it also removes the other
+  date filters. AVERAGEX & co over SUMMARIZE / VALUES group by those columns, then combine the groups
+  (`extra` = the grouping columns after the first).
 - RANKX(ALL|ALLSELECTED(T[c]), [M], , DESC) and the Pareto `SUMX(TOPN(rank, ADDCOLUMNS(...)), ...)` become
   `ir.OverRows`: windows over the visual's rows (the visual must group by T[c]), partitioned by its other columns.
   A dense rank with a TOPN tie-break keeps its SQL but is flagged (exact only without ties).

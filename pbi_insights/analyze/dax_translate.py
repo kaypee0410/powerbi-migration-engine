@@ -412,7 +412,13 @@ class Translator:
     def arith(self, op, L, R):
         if isinstance(L, Agg) and isinstance(R, Agg) and L.func == R.func == "SUM" and L.table == R.table \
                 and L.pred == R.pred and L.ignore == R.ignore and not L.distinct and not R.distinct:
-            return Agg("SUM", Bin(op, _coalesce0(L.arg), _coalesce0(R.arg)), L.table, False, L.pred, L.ignore)
+            # rows where both are blank add nothing (DAX: BLANK + BLANK = BLANK, so a group of such rows is blank)
+            both_blank = Bin("AND", IsNull(L.arg), IsNull(R.arg)) if not isinstance(L.arg, Lit) \
+                and not isinstance(R.arg, Lit) else None
+            arg = Bin(op, _coalesce0(L.arg), _coalesce0(R.arg))
+            if both_blank is not None:
+                arg = Case(((both_blank, Null()),), arg)
+            return Agg("SUM", arg, L.table, False, L.pred, L.ignore)
         if isinstance(L, Lit) and isinstance(R, Lit) and all(isinstance(x.value, (int, float)) for x in (L, R)):
             return Lit(L.value + R.value if op == "+" else L.value - R.value)
         if has_agg(L) or has_agg(R):
@@ -691,6 +697,9 @@ class Translator:
         rows = self.over_rows_iter(name, tbl, expr, ctx)
         if rows is not None:
             return rows
+        groups = self.over_groups(name, tbl, expr, ctx)
+        if groups is not None:
+            return groups
         over = self.over_values(name, tbl, expr, ctx)
         if over is not None:
             return over
@@ -719,7 +728,7 @@ class Translator:
         # Filters of THIS CALCULATE intersect with each other. Boolean filters ("pred") replace outer filters
         # (visual or an outer CALCULATE) on the same columns; KEEPFILTERS and FILTER(T, ...) ("keep", "table")
         # never replace anything: FILTER(T, ...) is evaluated inside the outer filters, so it intersects.
-        new, kept, table_filter, ignore, tables, period = None, None, False, None, [], None
+        new, kept, table_filter, ignore, tables, period, params = None, None, False, None, [], None, []
         pctx = replace(ctx, mode="row", any_table=True)
         for f in filters:
             f = self.table_node(f, ctx)
@@ -733,6 +742,15 @@ class Translator:
                 ignore = ig if ignore is None else ignore.union(ig)
                 if ignore is None:
                     return self.review("ALLSELECTED next to ALL / REMOVEFILTERS in one CALCULATE: check by hand")
+            elif kind == "pred" and payload is not None and not isinstance(payload, Review) and aggs_in(payload):
+                # T[c] = SELECTEDVALUE(...), T[c] <= MAX(...): a filter whose value comes from the visual cell
+                for c in conjuncts(payload):
+                    if not aggs_in(c):
+                        new = and_(new, c)
+                    elif _cell_comparison(c):
+                        params.append(c)
+                    else:
+                        return self.row_pred(c)
             elif kind in ("pred", "keep", "table"):
                 if kind == "table":
                     payload, t = payload
@@ -764,6 +782,11 @@ class Translator:
             # FILTER(T, ...) carries the outer filter on a column that a sibling boolean filter replaces
             return self.review("FILTER(table, ...) next to a filter that replaces an outer filter on the same "
                                "column: the FILTER keeps the outer filter, check the result by hand")
+        if params:
+            if period is not None or independent or table_filter or (ignore is not None and ignore.selected):
+                return self.review("a filter with a value from the visual cell next to time intelligence, "
+                                   "ALLSELECTED or FILTER(table): check by hand")
+            return self.cell_filter(expr, ctx, params, ignore, new, kept, tables)
         if period is not None:
             if ignore is not None or independent or table_filter:
                 return self.review("a time-intelligence filter next to ALL / FILTER(table) in one CALCULATE: "
@@ -913,9 +936,9 @@ class Translator:
         inner = self.tr(expr, replace(ctx, pred=stripped[0], table_preds=stripped[1]))
         if reviews_in(inner):
             return inner
-        if ITER[name] != "SUM" and not _blank_when_empty(inner):
+        if not _blank_when_empty(inner):
             # DAX iterates every value (with no data too); the SQL only sees values with data, which is the
-            # same only when the measure is blank there (AVERAGEX & co skip blanks)
+            # same only when the measure is blank there (AVERAGEX & co skip blanks, SUMX adds nothing)
             return self.review(f"{name} over {col[0]}[{col[1]}] of a measure that is not blank where there is no "
                                f"data (+ 0, COALESCE, DIVIDE with an alternate result ...): check by hand")
         aggs = aggs_in(inner, into_scalar=True)
@@ -1116,6 +1139,142 @@ class Translator:
                 return expr[1].lower()
         return None
 
+    def over_groups(self, name: str, tbl, expr, ctx: _Ctx):
+        """AVERAGEX(SUMMARIZE(T, T[c1], T[c2]), [M]) / AVERAGEX(VALUES(T[c]), [M]): [M] for each combination of the
+        columns that exists in the cell (context transition), then combined: group by the columns first, then
+        AVG over the groups of each row. Each group's own filter on c1, c2 only narrows the cell's, so the
+        other filters of the cell stay."""
+        if tbl[0] != "func":
+            return None
+        if tbl[1] == "SUMMARIZE" and len(tbl[2]) >= 2 and all(x[0] in ("col", "ref") for x in tbl[2][1:]):
+            t = self.table_arg(tbl[2][0])
+            cols = [self.column_arg(x, replace(ctx, host=t or ctx.host)) for x in tbl[2][1:]]
+            if not t or not all(cols) or any(c[0] != t for c in cols):
+                return self.review(f"{name} over SUMMARIZE with columns of other tables: check by hand")
+        elif tbl[1] in ("VALUES", "DISTINCT") and len(tbl[2]) == 1 and tbl[2][0][0] in ("col", "ref"):
+            col = self.column_arg(tbl[2][0], ctx)
+            if not col:
+                return None
+            if tbl[1] == "DISTINCT" and self.graph and self.graph.is_dimension(col[0]):
+                # VALUES adds the blank row (facts with no match), DISTINCT does not; the SQL cannot tell it apart
+                return self.review(f"{name} over DISTINCT({col[0]}[{col[1]}]) leaves out the blank row of facts "
+                                   f"with no {col[0]} match: use VALUES or check by hand")
+            cols = [col]
+        else:
+            return None
+        if ctx.mode == "row" or ctx.row_tables or ctx.calc_col:
+            return self.review(f"{name} over {tbl[1]} inside another iteration: check by hand")
+        if not (expr[0] in ("ref", "col") and self.idx.measure_in(expr) or expr[0] == "func" and expr[1] == "CALCULATE"):
+            return self.review(f"{name} over {tbl[1]} without a measure or CALCULATE (no context transition): "
+                               f"check by hand")
+        inner = self.tr(expr, ctx)
+        if reviews_in(inner):
+            return inner
+        aggs = aggs_in(inner, into_scalar=True)
+        agg_tables = {x.table for x in aggs}
+        if not aggs or len(agg_tables) != 1 or any(isinstance(x, (Scalar, OverValues, OverRows)) for x in walk(inner)) \
+                or any(x.ignore is not None for x in aggs):
+            return self.review(f"{name} over {tbl[1]} of a measure that mixes tables or totals: check by hand")
+        table = agg_tables.pop()
+        if cols[0][0] not in self.expanded(table):
+            return self.review(f"{name} over {cols[0][0]} columns, which do not filter {table}: check by hand")
+        if not _blank_when_empty(inner):
+            return self.review(f"{name} over {tbl[1]} of a measure that is not blank where there is no data: "
+                               f"check by hand")
+        grouped = {tuple(c) for c in cols}
+        if any(a.pred is not None and {(c.table, c.column) for c in cols_in(a.pred)} & grouped for a in aggs):
+            # CALCULATE([M], T[c] = 1) inside replaces each group's own value: every group gets the same number
+            return self.review(f"{name} over {tbl[1]} of a measure that filters the iterated column itself: "
+                               f"check by hand")
+        self.pattern("Iterator over a grouped table")
+        names = ", ".join(f"{t}[{c}]" for t, c in cols)
+        note = (f"{name} over the combinations of {names} in each cell: each insight's SQL groups the measure by "
+                f"{names} and combines the groups with {ITER[name]} (groups with no data are skipped, as {name} "
+                f"skips blanks).")
+        self.note(note)
+        return OverValues(ITER[name], inner, Col(*cols[0]), None, Ignore(), table, note,
+                          extra=tuple(Col(*c) for c in cols[1:]))
+
+    def cell_filter(self, expr, ctx: _Ctx, params, ignore, new, kept, tables):
+        """CALCULATE(expr, T[c] = SELECTEDVALUE(P[x]), ...): a boolean filter whose value is the visual cell's own
+        (an aggregate). Like any boolean filter it replaces the filters on T[c]; in SQL, the cell's values join
+        the rows (OverValues SET with `cond` = the comparisons), or narrow the groups of a SUMMARIZE iteration."""
+        pcols = sorted({(c.table, c.column) for p in params for c in _row_cols(p)})
+        drop = Ignore(cols=tuple(pcols))
+        for t, c in pcols:
+            dtype = (self.idx.columns.get((t, c)) or {}).get("data_type")
+            if dtype == "Date/time" and self.graph and any(p == t and pc == c for edges in self.graph.parents.values()
+                                                            for p, _, pc in edges):
+                # a filter on the date column of a relationship removes every filter on the date table
+                drop = drop.union(Ignore(tables=tuple(sorted(self.expanded(t)))))
+        if ignore is not None:
+            drop = drop.union(ignore)
+        params = [self.blank_safe_comparison(p) for p in params]
+        bad = next((p for p in params if isinstance(p, Review)), None)
+        if bad is not None:
+            return bad
+        stripped = self.strip_filters(ctx, drop)
+        if isinstance(stripped, Review):
+            return stripped
+        pred = and_(override(stripped[0], new, keep=[c for c, _ in stripped[1]]), kept)
+        inner = self.tr(expr, replace(ctx, pred=pred, table_preds=stripped[1] + tuple(tables)))
+        if reviews_in(inner):
+            return inner
+        cond = None
+        for p in params:
+            cond = and_(cond, p)
+        what = " and ".join(f"{t}[{c}]" for t, c in pcols)
+        if isinstance(inner, OverValues) and inner.cond is None and inner.func != "SET":
+            grouped = {(inner.col.table, inner.col.column)} | {(c.table, c.column) for c in inner.extra}
+            if not set(pcols) <= grouped:
+                return self.review(f"a filter with a value from the visual cell on {what}, around an iteration over "
+                                   f"other columns: check by hand")
+            self.note(f"The filter on {what} takes its value from each visual cell: it picks the groups of that cell.")
+            both = inner.drop.union(drop)
+            if both is None:
+                return self.review("ALLSELECTED around a filter with a value from the visual cell: check by hand")
+            return replace(inner, cond=cond, drop=both)
+        aggs = aggs_in(inner, into_scalar=True)
+        agg_tables = {x.table for x in aggs}
+        if not aggs or len(agg_tables) != 1 or any(isinstance(x, (Scalar, OverValues, OverRows)) for x in walk(inner)) \
+                or any(x.ignore is not None for x in aggs):
+            return self.review(f"a filter with a value from the visual cell around a measure that mixes tables, "
+                               f"totals or iterations: check by hand")
+        table = agg_tables.pop()
+        if any(t not in self.expanded(table) for t, _ in pcols):
+            return self.review(f"a filter with a value from the visual cell on {what}, which does not filter {table}: "
+                               f"check by hand")
+        if not _blank_when_empty(inner):
+            return self.review("a filter with a value from the visual cell around a measure that is not blank where "
+                               "there is no data: check by hand")
+        self.pattern("Filter with a value from the visual cell")
+        note = (f"The filter on {what} takes its value from each visual cell (SELECTEDVALUE ...): each insight's SQL "
+                f"computes the measure over the {table} rows that match the cell's values, without the other "
+                f"filters on {what}.")
+        self.note(note)
+        return OverValues("SET", inner, Col(*pcols[0]), cond, drop, table, note)
+
+    def blank_safe_comparison(self, p):
+        """A comparison of a row column with a cell value, with DAX's BLANK rule: BLANK compares as 0 (numbers) or
+        "" (text), on either side (a cell with no single selected value, or a blank row value)."""
+        if not isinstance(p, Bin):
+            return p                       # IN: strict equality per value, NULL never matches in either
+        row = p.left if _row_cols(p.left) else p.right
+        col = _row_cols(row)[0]
+        dtype = (self.idx.columns.get((col.table, col.column)) or {}).get("data_type")
+        if dtype in ("Whole number", "Decimal number", "Fixed decimal"):
+            zero = Lit(0)
+        elif dtype == "Text":
+            zero = Lit("")
+        elif dtype == "Date/time":
+            zero = Fn("DATE", (Lit(1899), Lit(12), Lit(30)))     # DAX's blank date: before every real date
+        elif p.op == "=":
+            return p                       # a blank value equals nothing that SQL would miss
+        else:
+            return self.review(f"a filter comparing {col.table}[{col.column}] ({dtype or 'unknown type'}) with a "
+                               f"value of the visual cell that may be blank: check by hand")
+        return Bin(p.op, Fn("COALESCE", (p.left, zero)), Fn("COALESCE", (p.right, zero)))
+
     def period_filter(self, expr, ctx: _Ctx, period, new, kept, tables):
         """CALCULATE(expr, DATEADD / SAMEPERIODLASTYEAR / DATESxTD / PREVIOUSx / NEXTx / PARALLELPERIOD(D[Date] ...)).
 
@@ -1306,6 +1465,10 @@ class Translator:
         outer, outer_tables = stripped
         inner = self.tr(expr, replace(ctx, pred=and_(override(outer, new, keep=[c for c, _ in outer_tables]), kept),
                                       table_preds=tuple(outer_tables) + tuple(table_conjuncts)))
+        if isinstance(inner, OverValues) and inner.cond is None and inner.func != "SET" and not ignore.selected:
+            # an iteration over the groups (SUMMARIZE / VALUES) of the cell, with some filters removed: the
+            # groups simply come without those filters
+            return replace(inner, drop=inner.drop.union(ignore))
         if any(isinstance(x, (OverValues, OverRows)) for x in walk(inner)):
             return self.review("a rolling / to-date iterator, rank or running total inside ALL / REMOVEFILTERS: "
                                "check by hand")
@@ -1422,6 +1585,19 @@ def _has_transition(n, idx) -> bool:
     if n[0] in ("ref", "col") and idx.measure_in(n):
         return True
     return any(_has_transition(x, idx) for x in n[1:])
+
+
+def _cell_comparison(c) -> bool:
+    """T[c] op <a value of the visual cell>: a comparison (or IN) of row columns with aggregates, nothing else."""
+    if isinstance(c, Bin) and c.op in _CMP:
+        sides = (c.left, c.right)
+    elif isinstance(c, InList):
+        sides = (c.x,) + tuple(c.values)
+    else:
+        return False
+    row = [s for s in sides if _row_cols(s)]
+    cell = [s for s in sides if aggs_in(s)]
+    return len(row) == 1 and not aggs_in(row[0]) and all(not _row_cols(s) for s in cell) and bool(cell)
 
 
 def _is_table_expr(n) -> bool:

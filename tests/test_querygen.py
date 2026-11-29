@@ -646,3 +646,89 @@ def test_reserved_word_sort_column_is_quoted_in_every_cte(model):
     # Month sorted by a column named Order (a reserved word): every CTE that carries it must quote it
     plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")], LM, month_sort="Order")
     assert (2026, 3, 3, 30.0, 25.0) in got
+
+
+# ---- filters with a value of the visual cell, and iterators over SUMMARIZE / VALUES ---------------------------
+def test_filter_with_a_value_from_the_cell(model):
+    # Sales[Amount] >= MAX(Sales[Amount]): MAX is the cell's own (East 30, West 9), and the filter replaces any
+    # filter on Amount
+    plan, got = _totals(model, [("Store", "Region")], ["Top"],
+                        extra={"Top": "CALCULATE([Total], Sales[Amount] >= MAX(Sales[Amount]))"})
+    assert got == [("East", 30.0), ("West", 9.0)]
+
+
+def test_average_over_summarize_groups(model):
+    # per Region, the average of the per-scenario totals: East (60 + 5) / 2, West (7 + 9) / 2
+    plan, got = _totals(model, [("Store", "Region")], ["Avg Scenario"],
+                        extra={"Avg Scenario": "AVERAGEX(SUMMARIZE(Sales, Sales[Scenario]), [Total])"})
+    assert got == [("East", 32.5), ("West", 8.0)]
+    plan, got = _totals(model, [("Store", "Region")], ["Avg Values"],
+                        extra={"Avg Values": "AVERAGEX(VALUES(Sales[Scenario]), [Total])"})
+    assert got == [("East", 32.5), ("West", 8.0)]
+
+
+def test_disconnected_axis_table_pattern(model):
+    # a disconnected "axis" table: rows are axis values; the measure reads them with SELECTEDVALUE and filters
+    # the facts with them. Axis rows: (Month, 1) -> scenario 1 total; (Avg, -) -> average over scenarios
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.graph import RelGraph
+    from pbi_insights.analyze.querygen import Dim, MeasureSpec, QueryBuilder, SortSpec
+    model["tables"].append({"name": "Axis", "hidden": False, "calculated": False})
+    model["columns"] += [{"table": "Axis", "column": c, "data_type": t, "dax": None, "sort_by": None}
+                         for c, t in (("Label", "Text"), ("Type", "Text"), ("Scen", "Whole number"))]
+    model["measures"].append({"table": "Axis", "name": "For Axis", "dax":
+                              'VAR t = SELECTEDVALUE(Axis[Type]) VAR s = SELECTEDVALUE(Axis[Scen]) RETURN SWITCH(TRUE(), '
+                              't = "Avg", CALCULATE(AVERAGEX(SUMMARIZE(Sales, Sales[Scenario]), [Total]), '
+                              'ALL(Sales[Scenario])), '
+                              't = "Scen", CALCULATE([Total], Sales[Scenario] = s))'})
+    graph = RelGraph(model["relationships"])
+    t = Translator(ModelIndex(model), graph).measure("For Axis")
+    assert not t.reviews, t.reviews
+    ds = [Dim("Axis", "Label", "Label")]
+    plan = QueryBuilder(graph, dialect="sqlite").build(ds, [MeasureSpec("For Axis", "", t.ir)], [],
+                                                       [SortSpec("dim", ds[0])])
+    con = sqlite_with_data()
+    con.execute("CREATE TABLE vw_axis (Label TEXT, Type TEXT, Scen INTEGER)")
+    con.executemany("INSERT INTO vw_axis VALUES (?, ?, ?)", [("Avg", "Avg", None), ("S1", "Scen", 1), ("S2", "Scen", 2)])
+    got = con.execute(plan.sql).fetchall()
+    # scenario totals: 1 = 67, 2 = 14; average 40.5
+    assert sorted(got) == [("Avg", 40.5), ("S1", 67.0), ("S2", 14.0)], plan.sql
+
+
+def test_running_total_on_the_date_column(model):
+    # Calendar[Date] <= MAX(Calendar[Date]) filters the relationship's date column, which removes the other date
+    # filters too: a running total from the first date (Feb 2025 = 9, Dec 2025 + 7, then 10, 25, 30)
+    plan, got = _ti(model, [("Calendar", "Year"), ("Calendar", "Month")],
+                    "CALCULATE([Total], Calendar[Date] <= MAX(Calendar[Date]))", names=("YTD Avg",))
+    assert not plan.reviews, plan.reviews
+    rows = {(y, m): v for y, m, v in got}
+    assert (2025, 1) not in rows and rows[(2025, 2)] == 9.0 and rows[(2025, 6)] == 9.0
+    assert rows[(2025, 12)] == 16.0 and rows[(2026, 1)] == 26.0 and rows[(2026, 3)] == 81.0
+
+
+def test_blank_cell_value_compares_as_zero(model):
+    # several stores per region: SELECTEDVALUE(Store[Area]) is blank, and DAX compares Amount >= BLANK as >= 0
+    plan, got = _totals(model, [("Store", "Region")], ["Min Area"],
+                        extra={"Min Area": "CALCULATE([Total], Sales[Amount] >= SELECTEDVALUE(Store[Area]))"})
+    assert got == [("East", 65.0), ("West", 16.0)]
+
+
+def test_groups_iterations_that_need_review(model):
+    t = _translate(model, **{
+        "Same Group": "SUMX(VALUES(Sales[Scenario]), CALCULATE([Total], Sales[Scenario] = 1))",
+        "Plus One": "SUMX(VALUES(Store[StoreID]), [Total] + 1)",
+        "Distinct Dim": "AVERAGEX(DISTINCT(Store[Region]), [Total])"})
+    assert any("filters the iterated column" in r for r in t["Same Group"].reviews)
+    assert t["Plus One"].reviews
+    assert any("blank row" in r for r in t["Distinct Dim"].reviews)
+
+
+def test_sum_plus_sum_stays_blank_when_both_are_blank():
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.planner import generic_measure_sql
+    from pbi_insights.extract.model import from_tmsl
+    import conftest
+    m = from_tmsl(conftest.tmsl())
+    m["measures"].append({"table": "Sales", "name": "Both", "dax": "SUM(Sales[Amount]) + SUM(Sales[Scenario])"})
+    s = generic_measure_sql(Translator(ModelIndex(m)).measure("Both").ir, "tsql")
+    assert "WHEN Sales.Amount IS NULL AND Sales.Scenario IS NULL THEN NULL" in s
