@@ -36,7 +36,12 @@ PATTERN_NOTES = {
                                  "the fact join (which would count fact rows).",
     "Filter-independent (ALL)": "Ignores report filters (FILTER(ALL(...))): keep it out of dashboard filter scope "
                                 "(Tableau: FIXED LOD).",
-    "Time intelligence": "Uses time-intelligence functions: rebuild with a date table (period offsets in SQL).",
+    "Total at a coarser grain (ALL)": "A total at a coarser grain than the visual's rows (share of total, "
+                                             "all-brand total): the Insight SQL tab computes it in its own CTE and "
+                                             "joins it back (Tableau: EXCLUDE LOD, but a filter on the excluded field "
+                                             "still applies to it, unlike ALL; QuickSight: a PRE_AGG window "
+                                             "partitioned by the visual's other fields).",
+    "Time intelligence":"Uses time-intelligence functions: rebuild with a date table (period offsets in SQL).",
 }
 
 

@@ -5,7 +5,8 @@ import re
 
 from sqlglot import exp
 
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, Review, SafeDiv, Scalar, Star, Un)
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, OverValues, Review, SafeDiv, Scalar,
+                 Star, Un)
 
 RESERVED = {
     "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CAST", "CHECK", "COLUMN",
@@ -24,6 +25,8 @@ PREC = {"OR": 1, "AND": 2, "NOT": 3, "=": 4, "<>": 4, "<": 4, ">": 4, "<=": 4, "
 BIN = {"+": exp.Add, "-": exp.Sub, "*": exp.Mul, "/": exp.Div, "=": exp.EQ, "<>": exp.NEQ, "<": exp.LT,
        ">": exp.GT, "<=": exp.LTE, ">=": exp.GTE, "AND": exp.And, "OR": exp.Or}
 AGG_CLS = {"SUM": exp.Sum, "AVG": exp.Avg, "MIN": exp.Min, "MAX": exp.Max, "MEDIAN": exp.Median}
+# re-adding grouped values in a window: SUM(SUM(x)), SUM(COUNT(x)), MIN(MIN(x)), MAX(MAX(x))
+REAGG = {"SUM": exp.Sum, "COUNT": exp.Sum, "MIN": exp.Min, "MAX": exp.Max}
 
 
 def snake(name: str) -> str:
@@ -66,6 +69,8 @@ def literal(v) -> exp.Expression:
 
 
 def not_null(e: exp.Expression) -> exp.Expression:
+    if e.find(exp.Select) is not None:
+        e = exp.Paren(this=e)        # NOT (SELECT ...) IS NULL, NOT (a + (SELECT ...)) IS NULL
     return exp.Not(this=exp.Is(this=e, expression=exp.Null()))
 
 
@@ -85,11 +90,13 @@ class Renderer:
     """IR -> sqlglot. `col_fn(Col)` places columns; `agg_fn(Agg)` may redirect an aggregate to a
     pre-computed column (multi-grain queries); `scalar_fn(Scalar)` builds filter-independent subqueries."""
 
-    def __init__(self, dialect: str, col_fn, agg_fn=None, scalar_fn=None):
+    def __init__(self, dialect: str, col_fn, agg_fn=None, scalar_fn=None, generic: bool = False, over_fn=None):
+        self.over_fn = over_fn          # OverValues -> a column of its own CTE (insight SQL)
         self.dialect = dialect
         self.col_fn = col_fn
         self.agg_fn = agg_fn
         self.scalar_fn = scalar_fn
+        self.generic = generic          # a measure's own SQL (no visual): totals print as OVER ()
 
     def _child(self, node, parent_prec: int, right: bool = False, strict_ops=("-", "/")) -> exp.Expression:
         e = self.r(node)
@@ -143,6 +150,16 @@ class Renderer:
             e = exp.Null()
             e.add_comments([" REVIEW: value that ignores filters "])
             return e
+        if isinstance(n, OverValues):
+            res = self.over_fn(n) if self.over_fn else None
+            if res is not None:
+                return res
+            # a measure on its own has no visual cell: show the per-value measure and how it is combined
+            inner = self.r(n.inner)
+            e = exp.Count(this=inner) if n.func == "COUNT" else AGG_CLS[n.func](this=inner)
+            e.add_comments([f" per value of {n.col.table}[{n.col.column}] in range for each visual cell "
+                            f"(GROUP BY {n.col.column}, then a range join): see the insight SQL "])
+            return e
         if isinstance(n, Review):
             e = exp.Null()
             e.add_comments([f" REVIEW: {n.reason} "])
@@ -159,6 +176,18 @@ class Renderer:
             res = self.agg_fn(a)
             if res is not None:
                 return res
+        e = self._agg(a)
+        if a.ignore is not None and self.generic:
+            # a measure on its own has no visual: show the total as a window and say how to partition it
+            if not a.distinct and a.func in REAGG:
+                w = exp.Window(this=REAGG[a.func](this=e), partition_by=[])
+                w.add_comments([f" PARTITION BY the visual's dimensions except {a.ignore.fields()} "])
+                return w
+            e.add_comments([f" a separate total per insight, grouped by the visual's dimensions except "
+                            f"{a.ignore.fields()} "])
+        return e
+
+    def _agg(self, a: Agg) -> exp.Expression:
         if isinstance(a.arg, Star):
             inner = exp.Star() if a.pred is None else exp.Case(ifs=[exp.If(this=self.r(a.pred), true=literal(1))])
             return exp.Count(this=inner)

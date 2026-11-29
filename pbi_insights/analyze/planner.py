@@ -65,10 +65,9 @@ def measure_dependencies(model: dict, idx: ModelIndex) -> dict:
             continue
         refs = []
         for n in ast_walk(ast):
-            if n[0] == "ref":
-                name = idx.measure(n[1])
-                if name and name != m["name"] and name not in refs:
-                    refs.append(name)
+            name = idx.measure_in(n)
+            if name and name != m["name"] and name not in refs:
+                refs.append(name)
         deps[m["name"]] = refs
     return deps
 
@@ -132,7 +131,7 @@ def cond_tree_ir(node: dict, idx: ModelIndex):
 
 def generic_measure_sql(ir, dialect: str) -> str:
     """A measure's logic as one SQL expression, columns qualified by their table name."""
-    rnd = Renderer(dialect, col_fn=lambda c: column(c.column, c.table))
+    rnd = Renderer(dialect, col_fn=lambda c: column(c.column, c.table), generic=True)
 
     def scalar(s):
         from sqlglot import exp
@@ -202,7 +201,8 @@ class Planner:
         return rows
 
     # ---- one visual ----------------------------------------------------------------------------------
-    def plan_visual(self, v: dict, page_filters: list, report_filters: list, slicer_filters: list) -> dict:
+    def plan_visual(self, v: dict, page_filters: list, report_filters: list, slicer_filters: list,
+                    page_slicer_fields=()) -> dict:
         base = {"id": v["id"], "page": v["page"], "title": v["title"], "visual_type": v["visual_type"],
                 "generic_type": v["generic_type"], "notes": [], "reviews": [], "sql": "", "dims": [], "measures": [],
                 "filters": [], "lineage": []}
@@ -274,8 +274,14 @@ class Planner:
                                              f"geocodes it (or add latitude/longitude).")
         # filters: visual + page + report + saved slicer selections
         filters, ftexts = [], []
+        # fields a user can still filter by in the target tool (no selection saved): a total that removes
+        # filters on them must keep its own SQL even though it changes nothing as saved
+        filterable = [r for r in (self.idx.column(t, c) for t, c in page_slicer_fields) if r]
         for f in list(v["visual_filters"]) + list(page_filters) + list(report_filters) + list(slicer_filters):
             if not f.get("applied"):
+                res = self.idx.column(f.get("table"), f.get("field"))
+                if res:
+                    filterable.append(res)
                 continue
             if f.get("field_kind") == "Measure":
                 base["reviews"].append(f"{f['level']} filter on a measure ({f['condition']}): apply it after aggregation")
@@ -313,7 +319,7 @@ class Planner:
                     sorts.append(SortSpec("dim", target, s["direction"] == "DESC"))
         if v.get("rendered_sort"):
             base["notes"].append(f"Last render was sorted by {', '.join(v['rendered_sort'])}.")
-        plan = self.qb.build(dims, measures, filters, sorts)
+        plan = self.qb.build(dims, measures, filters, sorts, filterable)
         base["notes"] += [n for n in plan.notes if n not in base["notes"]]
         base["reviews"] += [r for r in plan.reviews if r not in base["reviews"]]
         # approach
@@ -322,6 +328,10 @@ class Planner:
             approach, complexity = "Filter control", "Low"
         elif base["reviews"] or any(t.reviews for t in mtr):
             approach, complexity = "Needs review", "High"
+        elif plan.over:
+            approach, complexity = "Custom SQL dataset (rolling / period-to-date values)", "High"
+        elif plan.totals and len(plan.agg_tables) == 1:
+            approach, complexity = "Custom SQL dataset (totals that remove filters)", "Medium"
         elif plan.form == "multi-grain":
             approach, complexity = "Custom SQL dataset (mixed grain)", "High"
         elif plan.form == "constant":
@@ -338,7 +348,11 @@ class Planner:
         suffix = {"Custom SQL dataset (mixed grain)": (" · build on an MV from the reference SQL",
                                                         " · custom SQL dataset from the reference SQL",
                                                         " · relationships (not joins) or the reference SQL"),
-                  "Fixed KPI (ignores filters)": (" · keep dashboard filters off this insight",
+                  "Custom SQL dataset (totals that remove filters)": (
+                      " · build on an MV from the reference SQL",
+                      " · custom SQL dataset, or sumOver(..., [kept fields], PRE_AGG)",
+                      " · EXCLUDE LOD for the removed fields, or the reference SQL"),
+                  "Fixed KPI (ignores filters)":(" · keep dashboard filters off this insight",
                                                   " · exclude this visual from filter scope",
                                                   " · use a FIXED LOD calculation")}.get(approach, ("", "", ""))
         if approach.startswith("Dimension dataset"):
@@ -376,13 +390,17 @@ class Planner:
     # ---- whole report ------------------------------------------------------------------------------------
     def plan_report(self) -> list[dict]:
         pages = {p["name"]: p for p in self.report.get("pages", [])}
-        slicer_by_page = {}
+        slicer_by_page, slicer_fields = {}, {}
         for v in self.report.get("visuals", []):
             if v.get("is_slicer") and v.get("slicer_selection"):
                 slicer_by_page.setdefault(v["page"], []).append(v["slicer_selection"])
+            if v.get("is_slicer"):
+                slicer_fields.setdefault(v["page"], []).extend(
+                    (f.get("table"), f.get("field")) for f in v.get("fields", []) if f.get("table") and f.get("field"))
         plans = []
         for v in self.report.get("visuals", []):
             plans.append(self.plan_visual(v, pages.get(v["page"], {}).get("filters", []),
                                           self.report.get("report_filters", []),
-                                          [] if v.get("is_slicer") else slicer_by_page.get(v["page"], [])))
+                                          [] if v.get("is_slicer") else slicer_by_page.get(v["page"], []),
+                                          [] if v.get("is_slicer") else slicer_fields.get(v["page"], [])))
         return plans

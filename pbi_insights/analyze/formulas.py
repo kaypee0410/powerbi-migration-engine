@@ -94,7 +94,7 @@ class ToolFormula:
             if t == "tableau":
                 return "{FIXED : " + inner + "}"
             return inner
-        if isinstance(n, (Review, Star)):
+        if isinstance(n, (Review, Star)) or type(n).__name__ == "OverValues":
             raise _Unsupported()
         raise _Unsupported()
 
@@ -116,6 +116,15 @@ class ToolFormula:
         return out
 
     def agg(self, a: Agg) -> str:
+        if a.ignore is None:
+            return self._agg(a)
+        ig = a.ignore
+        if self.tool != "tableau" or ig.tables or ig.everything or ig.keep or not ig.cols:
+            raise _Unsupported()
+        # Tableau applies dimension filters before EXCLUDE; ALL also drops a filter on the field (see the notes)
+        return "{EXCLUDE " + ", ".join(f"[{c}]" for _, c in ig.cols) + " : " + self._agg(a) + "}"
+
+    def _agg(self, a: Agg) -> str:
         t = self.tool
         name = AGG_NAMES[t][a.func]
         if isinstance(a.arg, Star):

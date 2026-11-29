@@ -11,8 +11,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from .dax_parser import DaxSyntaxError, functions_used, parse_dax
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, Review, SafeDiv, Scalar, Star,
-                 Un, aggs_in, and_, cols_in, has_agg, is_boolean, map_aggs, override, reviews_in)
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Ignore, InList, IsNull, Lit, Null, OverValues, Review,
+                 SafeDiv, Scalar, Star, Un, aggs_in, and_, cols_in, conjuncts, has_agg, is_boolean, map_aggs, override,
+                 reviews_in, walk)
 
 AGG = {"SUM": "SUM", "AVERAGE": "AVG", "MIN": "MIN", "MAX": "MAX", "COUNT": "COUNT", "COUNTA": "COUNT",
        "MEDIAN": "MEDIAN"}
@@ -32,6 +33,23 @@ SIMPLE_SCALAR = {"ABS": "ABS", "SQRT": "SQRT", "EXP": "EXP", "LN": "LN", "LOG10"
                  "TRIM": "TRIM", "LEN": "LENGTH", "VALUE": "TONUMBER", "WEEKDAY": "WEEKDAY", "WEEKNUM": "WEEKNUM",
                  "EOMONTH": "EOMONTH", "EDATE": "EDATE"}
 CMP_OPS = {"=", "==", "<>", "<", ">", "<=", ">="}
+# functions that return a table: a VAR holding one keeps its DAX, expanded where a table is expected
+TABLE_FNS = {"FILTER", "ALL", "ALLSELECTED", "ALLEXCEPT", "ALLNOBLANKROW", "VALUES", "DISTINCT", "CALCULATETABLE",
+             "SUMMARIZE", "SUMMARIZECOLUMNS", "ADDCOLUMNS", "SELECTCOLUMNS", "TOPN", "DATATABLE", "UNION", "EXCEPT",
+             "INTERSECT", "CROSSJOIN", "GENERATE", "GENERATESERIES", "CALENDAR", "CALENDARAUTO", "TREATAS",
+             "DATESYTD", "DATESQTD", "DATESMTD", "DATESBETWEEN", "DATESINPERIOD", "DATEADD", "SAMEPERIODLASTYEAR",
+             "PARALLELPERIOD", "PREVIOUSDAY", "PREVIOUSMONTH", "PREVIOUSQUARTER", "PREVIOUSYEAR", "NEXTDAY",
+             "NEXTMONTH", "NEXTQUARTER", "NEXTYEAR"}
+PERIOD_TO_DATE = {"DATESYTD": "year", "DATESQTD": "quarter", "DATESMTD": "month"}
+
+
+@dataclass(frozen=True)
+class TableVar:
+    """VAR t = <table expression>: kept as DAX (expanded where a table is expected), with the row depth at
+    which it was defined."""
+    ast: tuple
+    depth: int
+    filters: str = ""            # repr of (pred, table_preds) where it was defined
 DATE_TOKENS = [("yyyy", "%Y"), ("yy", "%y"), ("mmmm", "%B"), ("MMMM", "%B"), ("mmm", "%b"), ("MMM", "%b"),
                ("dddd", "%A"), ("ddd", "%a"), ("mm", "%m"), ("MM", "%m"), ("dd", "%d"), ("hh", "%H"),
                ("HH", "%H"), ("nn", "%M"), ("ss", "%S"), ("m", "%m"), ("M", "%m"), ("d", "%d")]
@@ -58,6 +76,19 @@ class ModelIndex:
 
     def measure(self, name: str | None) -> str | None:
         return self._meas_ci.get((name or "").lower())
+
+    def measure_in(self, node) -> str | None:
+        """The measure a reference node names: [M], or 'T'[M] when T has no column M and M lives in T
+        (DAX allows qualifying a measure with its home table, which looks like a column reference)."""
+        if not isinstance(node, tuple) or not node:
+            return None
+        if node[0] == "ref":
+            return self.measure(node[1])
+        if node[0] == "col" and not self.column(node[1], node[2]):
+            name = self.measure(node[2])
+            if name and (self.table(node[1]) or "").lower() == (self.measures[name].get("table") or "").lower():
+                return name
+        return None
 
     def is_calculated(self, table: str, column: str) -> bool:
         c = self.columns.get((table, column))
@@ -89,6 +120,8 @@ class _Ctx:
     any_table: bool = False          # predicate context: any column may be referenced row by row
     inline_calc: bool = False        # views: expand calculated columns into their SQL
     calc_col: bool = False           # inside a calculated column: row context, no filter context
+    table_preds: tuple = ()          # ((conjunct of pred, T), ...) from FILTER(T, ...): a filter on every column
+                                     # of T, so removing or replacing one column of T does not drop it
 
     def var(self, name: str):
         """(ir, row depth at definition) of a variable, or None."""
@@ -174,7 +207,7 @@ class Translator:
         res.measure_refs, res.column_refs = acc.measure_refs, acc.column_refs
         res.functions = sorted(functions_used(ast))
         res.explanation = explain(ast)
-        if ast[0] == "ref" and self.idx.measure(ast[1]):
+        if self.idx.measure_in(ast):
             res.is_alias = True
             res.patterns.insert(0, "Alias")
         res.status = "Needs review" if res.reviews else ("Translated with notes" if res.notes else "Translated")
@@ -232,6 +265,9 @@ class Translator:
         if k == "empty":
             return Null()
         if k == "col":
+            m = self.idx.measure_in(n)
+            if m:
+                return self.measure_ref(m, ctx)
             return self.column_ref(n[1], n[2], ctx)
         if k == "ref":
             m = self.idx.measure(n[1])
@@ -242,6 +278,8 @@ class Translator:
             entry = ctx.var(n[1])
             if entry is not None:
                 v, depth = entry
+                if isinstance(v, TableVar):
+                    return self.review(f"variable {n[1]} holds a table and is used where a value is expected")
                 if len(ctx.row_tables) > depth and _row_values(v):
                     # VAR x = T[c] RETURN ... FILTER(T, T[c] <= x): x is the OUTER row's value (the EARLIER
                     # pattern). In SQL it would look like the iterated column and the filter would become
@@ -258,7 +296,9 @@ class Translator:
         if k == "var":
             c = ctx
             for name, e in n[1]:
-                c = replace(c, vars=c.vars + ((name, self.tr(e, c), len(c.row_tables)),))
+                value = (TableVar(e, len(c.row_tables), repr((c.pred, c.table_preds))) if _is_table_expr(e)
+                         else self.tr(e, c))
+                c = replace(c, vars=c.vars + ((name, value, len(c.row_tables)),))
             return self.tr(n[2], c)
         if k == "neg":
             x = self.tr(n[1], ctx)
@@ -299,7 +339,7 @@ class Translator:
             return self.review(f"measure [{name}] evaluated per row (context transition): needs a grouped subquery")
         if name in self._stack:
             return self.review(f"circular reference to [{name}]")
-        key = (name, repr(ctx.pred))
+        key = (name, repr(ctx.pred), repr(ctx.table_preds))
         if key in self._ir_cache:
             ir, notes, patterns = self._ir_cache[key]
             for x in notes:
@@ -311,7 +351,7 @@ class Translator:
         n0, p0 = len(self.acc.notes), len(self.acc.patterns)
         self._stack.append(name)
         try:
-            ir = self.tr(self._parse(m["dax"]), _Ctx(host=m["table"], pred=ctx.pred))
+            ir = self.tr(self._parse(m["dax"]), _Ctx(host=m["table"], pred=ctx.pred, table_preds=ctx.table_preds))
         except DaxSyntaxError as ex:
             ir = self.review(f"measure [{name}] could not be parsed: {ex}")
         finally:
@@ -371,8 +411,8 @@ class Translator:
 
     def arith(self, op, L, R):
         if isinstance(L, Agg) and isinstance(R, Agg) and L.func == R.func == "SUM" and L.table == R.table \
-                and L.pred == R.pred and not L.distinct and not R.distinct:
-            return Agg("SUM", Bin(op, _coalesce0(L.arg), _coalesce0(R.arg)), L.table, False, L.pred)
+                and L.pred == R.pred and L.ignore == R.ignore and not L.distinct and not R.distinct:
+            return Agg("SUM", Bin(op, _coalesce0(L.arg), _coalesce0(R.arg)), L.table, False, L.pred, L.ignore)
         if isinstance(L, Lit) and isinstance(R, Lit) and all(isinstance(x.value, (int, float)) for x in (L, R)):
             return Lit(L.value + R.value if op == "+" else L.value - R.value)
         if has_agg(L) or has_agg(R):
@@ -616,6 +656,9 @@ class Translator:
 
     # ---- aggregation over tables -------------------------------------------------------------------
     def countrows(self, n, ctx: _Ctx):
+        n = self.table_node(n, ctx)
+        if isinstance(n, Review):
+            return n
         t = self.table_arg(n)
         if t:
             return Agg("COUNT", Star(), t, False, ctx.pred)
@@ -636,7 +679,12 @@ class Translator:
         self.pattern("Iterator (row by row)")
         if len(a) < 2:
             return self.review(f"{name} needs a table and an expression")
-        tbl, expr = a[0], a[1]
+        tbl, expr = self.table_node(a[0], ctx), a[1]
+        if isinstance(tbl, Review):
+            return tbl
+        over = self.over_values(name, tbl, expr, ctx)
+        if over is not None:
+            return over
         t, extra = self.table_arg(tbl), None
         if not t and tbl[0] == "func" and tbl[1] == "FILTER" and len(tbl[2]) == 2:
             t = self.table_arg(tbl[2][0])
@@ -662,14 +710,28 @@ class Translator:
         # Filters of THIS CALCULATE intersect with each other. Boolean filters ("pred") replace outer filters
         # (visual or an outer CALCULATE) on the same columns; KEEPFILTERS and FILTER(T, ...) ("keep", "table")
         # never replace anything: FILTER(T, ...) is evaluated inside the outer filters, so it intersects.
-        new, kept, table_filter = None, None, False
+        new, kept, table_filter, ignore, tables = None, None, False, None, []
         pctx = replace(ctx, mode="row", any_table=True)
         for f in filters:
+            f = self.table_node(f, ctx)
+            if isinstance(f, Review):
+                return f
             kind, payload = self.filter_arg(f, pctx)
-            if kind in ("pred", "keep", "table"):
+            if kind == "remove":
+                ig = self.modifier(*payload)
+                if isinstance(ig, Review):
+                    return ig
+                ignore = ig if ignore is None else ignore.union(ig)
+                if ignore is None:
+                    return self.review("ALLSELECTED next to ALL / REMOVEFILTERS in one CALCULATE: check by hand")
+            elif kind in ("pred", "keep", "table"):
+                if kind == "table":
+                    payload, t = payload
                 payload = self.row_pred(payload)
                 if isinstance(payload, Review):
                     return payload
+                if kind == "table":
+                    tables += [(c, t) for c in conjuncts(payload)]
                 if kind == "pred":
                     new = and_(new, payload)
                 else:
@@ -689,10 +751,16 @@ class Translator:
             # FILTER(T, ...) carries the outer filter on a column that a sibling boolean filter replaces
             return self.review("FILTER(table, ...) next to a filter that replaces an outer filter on the same "
                                "column: the FILTER keeps the outer filter, check the result by hand")
-        pred = and_(override(ctx.pred, new), kept)
+        if ignore is not None:
+            return self.removed_filters(expr, ctx, ignore, new, kept, independent, table_filter, tables)
+        pred = and_(override(ctx.pred, new, keep=[c for c, _ in ctx.table_preds]), kept)
+        tctx = replace(ctx, table_preds=ctx.table_preds + tuple(tables))
         if independent:
             table, cond = independent
-            inner = self.tr(expr, replace(ctx, pred=and_(and_(cond, new), kept)))
+            inner = self.tr(expr, replace(tctx, pred=and_(and_(cond, new), kept), table_preds=tuple(tables)))
+            if _selected_inside(inner) or any(isinstance(x, OverValues) for x in walk(inner)):
+                return self.review("ALLSELECTED or a rolling / to-date iterator inside FILTER(ALL(...)): "
+                                   "check by hand")
             agg_tables = {x.table for x in aggs_in(inner)}
             lookup = set(self.graph.reachable(table)) if self.graph else set()
             if agg_tables and agg_tables <= ({table} | lookup):
@@ -705,7 +773,253 @@ class Translator:
                                f"needs a separate dataset or a window function")
         if pred is not ctx.pred:
             self.pattern("Filtered aggregate (CALCULATE)")
-        return self.tr(expr, replace(ctx, pred=pred))
+        return self.tr(expr, replace(tctx, pred=pred))
+
+    def table_node(self, n, ctx: _Ctx):
+        """Expand a VAR that holds a table into its DAX (DAX evaluates it where it is defined, so only when the
+        row context is still the same)."""
+        if n[0] == "name":
+            entry = ctx.var(n[1])
+            if entry is not None and isinstance(entry[0], TableVar):
+                if len(ctx.row_tables) != entry[0].depth:
+                    return self.review(f"table variable {n[1]} used inside another iteration: check by hand")
+                if repr((ctx.pred, ctx.table_preds)) != entry[0].filters:
+                    # DAX evaluated the table once, under the filters where it was defined
+                    return self.review(f"table variable {n[1]} used under different filters (inside a CALCULATE) "
+                                       f"than where it is defined: check by hand")
+                return entry[0].ast
+        return n
+
+    def strip_filters(self, ctx: _Ctx, ignore: Ignore):
+        """ctx.pred without the conjuncts `ignore` removes: (pred, table_preds), or a Review when a conjunct is
+        only partly covered. FILTER(T, ...) conjuncts go only when all of T is covered."""
+        outer, outer_tables = None, []
+        table_of = {repr(c): t for c, t in ctx.table_preds}
+        for c in conjuncts(ctx.pred):
+            if repr(c) in table_of:
+                t = table_of[repr(c)]
+                if not (ignore.everything or t in ignore.tables):
+                    outer = and_(outer, c)
+                    outer_tables.append((c, t))
+                continue
+            cs = cols_in(c)
+            covered = [x for x in cs if ignore.covers(x.table, x.column)]
+            if not covered:
+                outer = and_(outer, c)
+            elif len(covered) < len(cs):
+                return self.review(f"an outer filter on several columns is only partly removed by "
+                                   f"{ignore.text()}: check by hand")
+        return outer, tuple(outer_tables)
+
+    def over_values(self, name: str, tbl, expr, ctx: _Ctx):
+        """AVERAGEX & co over the values of ONE column, with a measure evaluated on each value:
+          * AVERAGEX(DATESYTD(Date[Date]), [M])                               (period to date: YTD / QTD / MTD)
+          * AVERAGEX(FILTER(ALL(T[c]), T[c] >= MAX(T[c]) - 2 && ...), [M])    (a rolling window over T[c])
+        Returns an OverValues, a Review, or None when the table is not one of these shapes."""
+        if tbl[0] != "func":
+            return None
+        fname, args = tbl[1], tbl[2]
+        if fname in PERIOD_TO_DATE:
+            col = self.column_arg(args[0], ctx) if args else None
+            if not col or len(args) > 1:
+                return self.review(f"{fname} with a year-end date or over an expression: check by hand")
+            dt, dc = col
+            if not self.graph or not any(p == dt and pc == dc for edges in self.graph.parents.values()
+                                         for p, _, pc in edges):
+                return self.review(f"{fname}({dt}[{dc}]): no relationship uses that date column, so Power BI keeps "
+                                   f"the other filters on {dt}; check by hand")
+            self.pattern("Time intelligence")
+            # the cell's last date: only the filters that can reach the date table
+            reach = set(self.expanded(dt))
+            anchor_pred = None
+            for c in conjuncts(ctx.pred):
+                if {x.table for x in cols_in(c)} <= reach:
+                    anchor_pred = and_(anchor_pred, c)
+            anchor = Agg("MAX", Col(dt, dc), dt, False, anchor_pred)
+            year = Fn("YEAR", (anchor,))
+            start = {"year": Fn("DATE", (year, Lit(1), Lit(1))),
+                     "month": Fn("DATE", (year, Fn("MONTH", (anchor,)), Lit(1))),
+                     "quarter": Fn("DATE", (year, Bin("+", Bin("*", Bin("-", Fn("QUARTER", (anchor,)), Lit(1)),
+                                                               Lit(3)), Lit(1)), Lit(1)))}[PERIOD_TO_DATE[fname]]
+            cond = Bin("AND", Bin(">=", Col(dt, dc), start), Bin("<=", Col(dt, dc), anchor))
+            # filtering the date column of a relationship removes every filter on the date table (whether that
+            # also holds for the per-date filters of an iterator is not certain: `unsure`, see _over_ctes)
+            drop = Ignore(tables=tuple(sorted(self.expanded(dt))))
+            unsure = (dt,)
+            coarser = {"year": {"year"}, "quarter": {"year", "quarter"},
+                       "month": {"year", "quarter", "month"}}[PERIOD_TO_DATE[fname]]
+            safe = tuple((dt, x) for (t2, x) in self.idx.columns if t2 == dt and self.date_part(dt, x, dc) in coarser)
+            what = (f"the dates of {dt}[{dc}] from the start of the {PERIOD_TO_DATE[fname]} to the last date of "
+                    f"each visual cell")
+        elif fname == "FILTER" and len(args) == 2 and args[0][0] == "func" \
+                and args[0][1] in ("ALL", "REMOVEFILTERS") and len(args[0][2]) == 1 and args[0][2][0][0] == "col":
+            col = self.column_arg(args[0][2][0], ctx)
+            if not col:
+                return None
+            t, c = col
+            if _has_transition(args[1], self.idx):
+                # CALCULATE or a measure in the condition is evaluated per value, not once per cell
+                return self.review(f"{name} over ALL({t}[{c}]) with CALCULATE or a measure in the FILTER condition: "
+                                   f"check by hand")
+            cond = self.cond(args[1], replace(ctx, mode="row", row_tables=ctx.row_tables + (t,)))
+            if isinstance(cond, Review):
+                return cond
+            row_cols = {x for x in _row_cols(cond)}
+            if row_cols != {Col(t, c)}:
+                return self.review(f"{name} over ALL({t}[{c}]) with a condition on other columns: check by hand")
+            dtype = (self.idx.columns.get((t, c)) or {}).get("data_type")
+            if dtype == "Date/time" and any(isinstance(x, BlankArith) or isinstance(x, Bin) and x.op in ("+", "-")
+                                            for x in walk(cond)):
+                return self.review(f"date arithmetic in the window over {t}[{c}] (for example MAX(date) - 40): "
+                                   f"write the date offset by hand")
+            drop = Ignore(cols=((t, c),))
+            in_relationship = self.graph and any(p == t and pc == c for edges in self.graph.parents.values()
+                                                 for p, _, pc in edges)
+            unsure = (t,) if dtype == "Date/time" and in_relationship else ()
+            safe = ()
+            what = f"the values of {t}[{c}] picked by the FILTER condition, relative to each visual cell"
+        else:
+            return None
+        if ctx.mode == "row" or ctx.row_tables:
+            return self.review(f"{name} over the values of a column inside another iteration: check by hand")
+        if not (expr[0] in ("ref", "col") and self.idx.measure_in(expr) or expr[0] == "func" and expr[1] == "CALCULATE"):
+            return self.review(f"{name} over the values of a column without a measure or CALCULATE (no context "
+                               f"transition): check by hand")
+        stripped = self.strip_filters(ctx, drop)
+        if isinstance(stripped, Review):
+            return stripped
+        if any(col[0] in self.expanded(t2) for _, t2 in stripped[1]):
+            # FILTER(T, ...) outside was evaluated in the cell's context: it still pins the cell's own rows
+            return self.review(f"{name} over {col[0]}[{col[1]}] under a FILTER(table, ...) on that table: "
+                               f"check by hand")
+        inner = self.tr(expr, replace(ctx, pred=stripped[0], table_preds=stripped[1]))
+        if reviews_in(inner):
+            return inner
+        if ITER[name] != "SUM" and not _blank_when_empty(inner):
+            # DAX iterates every value (with no data too); the SQL only sees values with data, which is the
+            # same only when the measure is blank there (AVERAGEX & co skip blanks)
+            return self.review(f"{name} over {col[0]}[{col[1]}] of a measure that is not blank where there is no "
+                               f"data (+ 0, COALESCE, DIVIDE with an alternate result ...): check by hand")
+        aggs = aggs_in(inner, into_scalar=True)
+        tables = {x.table for x in aggs}
+        if not aggs or len(tables) != 1 or any(isinstance(x, (Scalar, OverValues)) for x in walk(inner)) \
+                or any(x.ignore is not None for x in aggs):
+            return self.review(f"{name} over the values of {col[0]}[{col[1]}] of a measure that mixes tables or "
+                               f"totals: check by hand")
+        table = tables.pop()
+        if col[0] not in self.expanded(table):
+            return self.review(f"{name} over {col[0]}[{col[1]}], which does not filter {table}: check by hand")
+        self.pattern("Iterator over a column's values (rolling / to date)")
+        note = (f"{name} over {what}: each insight's SQL groups the measure by {col[0]}[{col[1]}] (without filters on "
+                f"{drop.fields()}) and combines the values in range for each row. Values with no data are skipped, "
+                f"as {name} skips blanks; a blank {col[1]} (which DAX compares as 0) is skipped too.")
+        self.note(note)
+        return OverValues(ITER[name], inner, Col(*col), cond, drop, table, note, unsure, safe)
+
+    def date_part(self, table: str, column: str, date_col: str) -> str | None:
+        """'year' / 'quarter' / 'month' when T[column] is YEAR / QUARTER / MONTH of T[date_col] (a calculated
+        column, or a column of an ADDCOLUMNS calculated table), else None."""
+        dax = (self.idx.columns.get((table, column)) or {}).get("dax")
+        expr = None
+        try:
+            if dax:
+                expr = self._parse(dax)
+            else:
+                calc = (self.idx.tables.get(table) or {}).get("calc_dax")
+                ast = self._parse(calc) if calc else None
+                if ast and ast[0] == "func" and ast[1] == "ADDCOLUMNS":
+                    pairs = ast[2][1:]
+                    for i in range(0, len(pairs) - 1, 2):
+                        if pairs[i][0] == "str" and pairs[i][1].lower() == column.lower():
+                            expr = pairs[i + 1]
+        except DaxSyntaxError:
+            return None
+        if expr and expr[0] == "func" and expr[1] in ("YEAR", "QUARTER", "MONTH") and len(expr[2]) == 1:
+            a = expr[2][0]
+            name = a[1] if a[0] == "ref" else a[2] if a[0] == "col" else None
+            if name and name.lower() == date_col.lower():
+                return expr[1].lower()
+        return None
+
+    def expanded(self, table: str) -> list[str]:
+        """A table and every table it looks up (many -> one): the columns whose filters reach its rows."""
+        return [table] + (list(self.graph.reachable(table)) if self.graph else [])
+
+    def modifier(self, name: str, args: list, ctx: _Ctx):
+        """ALL / REMOVEFILTERS / ALLEXCEPT / ALLSELECTED used as a CALCULATE filter -> Ignore (or a Review)."""
+        if name not in ("ALL", "REMOVEFILTERS", "ALLEXCEPT", "ALLSELECTED"):
+            return self.review(f"{name}(...) removes filters in a way the SQL does not reproduce: check by hand")
+        selected = name == "ALLSELECTED"
+        if not args:
+            return Ignore(everything=True, selected=selected)
+        if name == "ALLEXCEPT":
+            t = self.table_arg(args[0])
+            keep = [self.column_arg(x, ctx) for x in args[1:]]
+            if not t or not all(keep):
+                return self.review("ALLEXCEPT over an expression: check by hand")
+            return Ignore(tables=tuple(sorted(self.expanded(t))), keep=tuple(sorted(keep)))
+        cols, tables = set(), set()
+        for x in args:
+            t = self.table_arg(x)
+            if t:
+                tables |= set(self.expanded(t))
+                continue
+            col = self.column_arg(x, ctx)
+            if not col:
+                return self.review(f"{name} over an expression: check by hand")
+            cols.add(col)
+        return Ignore(tuple(sorted(cols)), tuple(sorted(tables)), selected=selected)
+
+    def removed_filters(self, expr, ctx: _Ctx, ignore: Ignore, new, kept, independent, table_filter, table_conjuncts):
+        """CALCULATE(expr, ALL(...), filters...): the modifiers remove filters first, then the filters apply."""
+        if independent:
+            return self.review("FILTER(ALL(...)) next to ALL / REMOVEFILTERS in one CALCULATE: check by hand")
+        if table_filter:
+            return self.review("FILTER(table, ...) next to ALL / REMOVEFILTERS: the FILTER keeps the outer filters "
+                               "the modifier removes, check by hand")
+        if ignore.selected and ctx.pred is not None:
+            return self.review("ALLSELECTED under another CALCULATE's filters: check by hand")
+        # FILTER(T, ...) filters every column of T: removing some columns of T leaves the others, which still
+        # pick the same rows, so only a modifier that clears all of T drops it
+        stripped = self.strip_filters(ctx, ignore)
+        if isinstance(stripped, Review):
+            return stripped
+        outer, outer_tables = stripped
+        inner = self.tr(expr, replace(ctx, pred=and_(override(outer, new, keep=[c for c, _ in outer_tables]), kept),
+                                      table_preds=tuple(outer_tables) + tuple(table_conjuncts)))
+        if any(isinstance(x, OverValues) for x in walk(inner)):
+            return self.review("a rolling / to-date iterator inside ALL / REMOVEFILTERS: check by hand")
+        aggs = aggs_in(inner)
+        if not aggs:
+            return inner
+        tables = {a.table for a in aggs}
+        if not ignore.selected and not ignore.keep and len(tables) == 1 and \
+                (ignore.everything or set(self.expanded(next(iter(tables)))) <= set(ignore.tables)):
+            # every filter that could reach the aggregated table is gone: a grand total on its own
+            if _selected_inside(inner):
+                return self.review("ALLSELECTED inside ALL / REMOVEFILTERS that removes every filter: "
+                                   "check by hand")
+            table = tables.pop()
+            self.pattern("Filter-independent (ALL)")
+            note = (f"Removes {ignore.text()}, which is every filter that reaches {table}: the value ignores "
+                    f"slicers and the visual's rows (a grand total).")
+            self.note(note)
+            return Scalar(map_aggs(inner, lambda a: replace(a, ignore=None)), table, note)
+
+        def add(a: Agg):
+            both = ignore if a.ignore is None else a.ignore.union(ignore)
+            if both is None:
+                return self.review("ALLSELECTED nested with ALL / REMOVEFILTERS: check by hand")
+            return replace(a, ignore=both)
+
+        self.pattern("Total at a coarser grain (ALL)")
+        if ignore.selected:
+            self.note(f"ALLSELECTED removes {ignore.text()} but keeps slicers and page, report and visual filters: "
+                      f"each insight's SQL computes this value in its own CTE, grouped by the visual's other columns.")
+        else:
+            self.note(f"Removes {ignore.text()}: each insight's SQL computes this value in its own CTE, grouped by "
+                      f"the visual's other columns and without filters on those columns.")
+        return map_aggs(inner, add)
 
     def filter_arg(self, f, pctx: _Ctx):
         if f[0] == "func":
@@ -714,7 +1028,7 @@ class Translator:
                 tbl, cond = a
                 t = self.table_arg(tbl)
                 if t:
-                    return "table", self.cond(cond, replace(pctx, row_tables=(t,)))
+                    return "table", (self.cond(cond, replace(pctx, row_tables=(t,))), t)
                 if tbl[0] == "func" and tbl[1] in ("ALL", "ALLNOBLANKROW", "REMOVEFILTERS") and tbl[2]:
                     ts = [self.table_arg(x) for x in tbl[2]]
                     if len(ts) == 1 and ts[0]:
@@ -724,13 +1038,17 @@ class Translator:
                 return "review", "FILTER over a computed table (VALUES, ALLSELECTED ...)"
             if name == "KEEPFILTERS" and a:
                 kind, payload = self.filter_arg(a[0], pctx)
-                if kind in ("pred", "table"):
+                if kind == "table":     # FILTER(T, ...) never replaces anything: KEEPFILTERS changes nothing
+                    return kind, payload
+                if kind == "pred":
                     return "keep", payload
                 if kind == "all":       # KEEPFILTERS(FILTER(ALL(T), cond)): intersects with the visual's filters
                     return "keep", payload[1]
+                if kind == "remove":
+                    return "review", f"KEEPFILTERS({payload[0]}(...)): check by hand"
                 return kind, payload
             if name in FILTER_MODIFIERS:
-                return "review", f"{name}(...) removes filters: needs a window function or a separate dataset"
+                return "remove", (name, a, pctx)
             if name in RELATIONSHIP_FNS:
                 return "review", f"{name} changes how tables relate: build the join explicitly"
             if name in TIME_INTEL:
@@ -745,6 +1063,59 @@ class Translator:
 
 _CMP = {"=": lambda a, b: a == b, "<>": lambda a, b: a != b, "<": lambda a, b: a < b,
         ">": lambda a, b: a > b, "<=": lambda a, b: a <= b, ">=": lambda a, b: a >= b}
+
+
+def _blank_when_empty(ir) -> bool:
+    """Is this measure BLANK when its table has no rows in the cell? (SUM / MAX ... are; + 0, COALESCE(..., 0)
+    and DIVIDE(..., ..., 0) are not.) COUNT is BLANK in DAX too; the SQL makes it NULL (see _over_ctes)."""
+    if isinstance(ir, Agg) or isinstance(ir, Null):
+        return True
+    if isinstance(ir, SafeDiv):
+        return _blank_when_empty(ir.num) and (ir.alt is None or _blank_when_empty(ir.alt))
+    if isinstance(ir, BlankArith):
+        return _blank_when_empty(ir.left) and _blank_when_empty(ir.right)
+    if isinstance(ir, Bin) and ir.op in ("*", "/"):
+        return _blank_when_empty(ir.left) or _blank_when_empty(ir.right)
+    if isinstance(ir, Un) and ir.op == "NEG":
+        return _blank_when_empty(ir.x)
+    if isinstance(ir, Fn) and ir.name in ("ROUND", "ABS", "CEIL", "FLOOR"):
+        return _blank_when_empty(ir.args[0])
+    if isinstance(ir, Case):
+        return all(_blank_when_empty(v) for _, v in ir.whens) and \
+            (ir.default is None or _blank_when_empty(ir.default))
+    return False
+
+
+def _has_transition(n, idx) -> bool:
+    """Does this DAX AST call CALCULATE or a measure (evaluated with context transition in a row context)?"""
+    if isinstance(n, list):
+        return any(_has_transition(x, idx) for x in n)
+    if not isinstance(n, tuple) or not n:
+        return False
+    if n[0] == "func" and n[1] in ("CALCULATE", "CALCULATETABLE"):
+        return True
+    if n[0] in ("ref", "col") and idx.measure_in(n):
+        return True
+    return any(_has_transition(x, idx) for x in n[1:])
+
+
+def _is_table_expr(n) -> bool:
+    return n[0] == "table" or (n[0] == "func" and n[1] in TABLE_FNS)
+
+
+def _row_cols(ir) -> list:
+    """Columns read row by row (not inside an aggregate or a separate value)."""
+    if isinstance(ir, Col):
+        return [ir]
+    if isinstance(ir, (Agg, Scalar, OverValues)):
+        return []
+    from .ir import children
+    return [c for ch in children(ir) for c in _row_cols(ch)]
+
+
+def _selected_inside(ir) -> bool:
+    """Does an aggregate in here use ALLSELECTED (which restores the visual's outer filters)?"""
+    return any(a.ignore is not None and a.ignore.selected for a in aggs_in(ir))
 
 
 def _is_date_value(x) -> bool:
@@ -891,6 +1262,10 @@ def classify_measure(tr: Translation, ast_is_alias: bool, graph=None) -> tuple[s
         return "Needs review", "High"
     if isinstance(ir, Lit):
         return "Constant", "Low"
+    if any(isinstance(x, OverValues) for x in walk(ir)):
+        return "Rolling / period-to-date (iterator over a column's values)", "Medium"
+    if any(a.ignore is not None for a in aggs_in(ir)):
+        return "Total at a coarser grain (ALL)", "Medium"
     if isinstance(ir, Scalar) or any(isinstance(x, Scalar) for x in _walk_top(ir)):
         return "Filter-independent (ALL)", "Medium"
     aggs = aggs_in(ir)

@@ -18,9 +18,9 @@ import sqlglot
 from sqlglot import exp
 
 from .graph import RelGraph
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Lit, Null, Review, SafeDiv, Scalar, Un, aggs_in, cols_in,
-                 reviews_in)
-from .sqlrender import Renderer, column, literal, not_null, snake, table_ref
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Lit, Null, OverValues, Review, SafeDiv, Scalar, Un, aggs_in,
+                 cols_in, map_aggs, reviews_in, walk)
+from .sqlrender import REAGG, Renderer, column, literal, not_null, snake, table_ref
 
 DEFAULT_VIEW_PREFIX = "vw_"
 
@@ -66,6 +66,8 @@ class QueryPlan:
     joins: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     reviews: list = field(default_factory=list)
+    totals: bool = False      # has values that remove filters (ALL / REMOVEFILTERS / ALLSELECTED)
+    over: bool = False        # has rolling / period-to-date values (an iterator over a column's values)
 
 
 class Naming:
@@ -163,6 +165,13 @@ class QueryBuilder:
         return sel.where(where) if where is not None else sel
 
     @staticmethod
+    def _key_eq(a: exp.Expression, b: exp.Expression) -> exp.Expression:
+        """Join two grouped CTEs on a dimension, blank member included: (a = b OR (a IS NULL AND b IS NULL))."""
+        both_null = exp.And(this=exp.Is(this=a.copy(), expression=exp.Null()),
+                            expression=exp.Is(this=b.copy(), expression=exp.Null()))
+        return exp.Paren(this=exp.Or(this=exp.EQ(this=a, expression=b), expression=exp.Paren(this=both_null)))
+
+    @staticmethod
     def _and(conds: list) -> exp.Expression | None:
         out = None
         for c in conds:
@@ -195,36 +204,78 @@ class QueryBuilder:
         return out
 
     # ------------------------------------------------------------------------------------- main
+    @staticmethod
+    def _effective(ir, dims: list[Dim], filters: list[FilterSpec], filterable=()):
+        """Drop an aggregate's `ignore` when it covers nothing this visual groups or filters by, or could be
+        filtered by (`filterable`: slicer and filter-pane fields with no selection saved): the value is then the
+        same as without ALL / REMOVEFILTERS, so it can share the plain GROUP BY."""
+        used = [(d.table, d.column) for d in dims] + [(d.table, d.sort_by) for d in dims if d.sort_by]
+        used += [(c.table, c.column) for f in filters for c in cols_in(f.ir)] + list(filterable)
+
+        def fix(a: Agg):
+            if a.ignore is not None and not any(a.ignore.covers(t, c) for t, c in used):
+                return replace(a, ignore=None)
+            return a
+        return map_aggs(ir, fix)
+
     def build(self, dims: list[Dim], measures: list[MeasureSpec], filters: list[FilterSpec],
-              sorts: list[SortSpec]) -> QueryPlan:
+              sorts: list[SortSpec], filterable=()) -> QueryPlan:
         plan = QueryPlan()
         self._name_outputs(dims, measures)
         for m in measures:
             plan.reviews += [r for r in reviews_in(m.ir) if r not in plan.reviews]
         if not measures:
             return self._distinct(dims, filters, sorts, plan)
-        groups: dict[str, list[Agg]] = {}
+        # copies keep `out`, which is all a measure sort refers to
+        measures = [replace(m, ir=self._effective(m.ir, dims, filters, filterable)) for m in measures]
+        groups: dict[tuple, list[Agg]] = {}
         for m in measures:
             for a in aggs_in(m.ir):
-                groups.setdefault(a.table, [])
-                if a not in groups[a.table]:
-                    groups[a.table].append(a)
-        plan.agg_tables = list(groups)
+                key = (a.table, a.ignore)
+                groups.setdefault(key, [])
+                if a not in groups[key]:
+                    groups[key].append(a)
+        plan.agg_tables = list(dict.fromkeys(t for t, _ in groups))
         if not groups:
             return self._constant(dims, measures, filters, sorts, plan)
         info = {}
-        for t, aggs in groups.items():
+        for key, aggs in groups.items():
+            t, ig = key
             reach = self._reach(t)
-            keys = [d for d in dims if d.table in reach]
+            keys = [d for d in dims if d.table in reach and not (ig and ig.covers(d.table, d.column))]
             flt = [f for f in filters if {c.table for c in cols_in(f.ir)} <= reach]
             for f in filters:
                 if f not in flt:
                     plan.notes.append(f"Filter {f.text} does not reach {t} (one-way relationship), so Power BI does "
                                       f"not apply it to the {t} figures; neither does the SQL.")
             for d in dims:
-                if d not in keys:
+                if d.table not in reach:
                     plan.notes.append(f"{d.table}[{d.column}] is not related to {t}: Power BI repeats the same {t} "
                                       f"value on every {d.column} row.")
+            dropped = []
+            if ig is not None:
+                for d in dims:
+                    if d.table in reach and d not in keys and d.sort_by and not ig.covers(d.table, d.sort_by):
+                        plan.reviews.append(f"{d.table}[{d.column}] is sorted by {d.sort_by}: Power BI also groups by "
+                                            f"{d.sort_by}, so removing filters on {d.column} alone does not give the "
+                                            f"total on each row. Add {d.table}[{d.sort_by}] to ALL / REMOVEFILTERS "
+                                            f"or check the value by hand")
+                if not ig.selected:
+                    dropped = [f for f in flt if any(ig.covers(c.table, c.column) for c in cols_in(f.ir))]
+                    for f in dropped:
+                        if not all(ig.covers(c.table, c.column) for c in cols_in(f.ir)):
+                            plan.reviews.append(f"filter {f.text} is only partly removed by ALL / REMOVEFILTERS: "
+                                                f"check by hand")
+                        same_table = [g for g in flt if g not in dropped and g.table == f.table]
+                        if same_table:
+                            # Power BI first narrows filters on one table to the combinations that exist there
+                            # (auto-exist), then removes the column: the kept filter is already narrowed
+                            plan.reviews.append(f"filter {f.text} is removed by ALL / REMOVEFILTERS while "
+                                                f"{same_table[0].text} on the same table stays: Power BI narrows "
+                                                f"both to existing combinations first, check the total by hand")
+                        plan.notes.append(f"Filter {f.text} does not apply to the values that ignore {ig.text()} "
+                                          f"(ALL / REMOVEFILTERS), as in Power BI.")
+                    flt = [f for f in flt if f not in dropped]
             needed = {d.table for d in keys} | {c.table for f in flt for c in cols_in(f.ir)}
             for a in aggs:
                 needed |= {c.table for c in cols_in(a)}
@@ -237,11 +288,26 @@ class QueryBuilder:
             if missing:
                 plan.reviews.append(f"aggregate over {t} uses columns of {', '.join(sorted(missing))}, "
                                     f"which {t} cannot reach through relationships")
-            info[t] = {"aggs": aggs, "keys": keys, "filters": flt, "needed": needed & reach}
-        if len(groups) == 1:
-            t = next(iter(groups))
-            if len(info[t]["keys"]) == len(dims):
-                return self._single(t, info[t], dims, measures, sorts, plan)
+            info[key] = {"aggs": aggs, "keys": keys, "filters": flt, "needed": needed & reach, "table": t,
+                         "ignore": ig, "dropped": dropped}
+        if any(isinstance(x, OverValues) for m in measures for x in walk(m.ir)):
+            # each rolling / to-date value needs its own CTEs joined to the rows: always the CTE form
+            plan.over = True
+            return self._multi(info, dims, measures, filters, sorts, plan)
+        if any(k[1] is not None for k in info):
+            plan.totals = True
+            if dims and any(_total_without_data(m.ir) for m in measures) \
+                    and not all(d.table == plan.agg_tables[0] for d in dims):
+                plan.notes.append("Power BI also lists rows that have no data of their own when a value that removes "
+                                  "filters is not blank there (for example every member of a dimension); this query "
+                                  "lists the rows that have data.")
+            single = self._window_info(info, dims)
+            if single is not None:
+                return self._single(single["table"], single, dims, measures, sorts, plan)
+        elif len(groups) == 1:
+            key = next(iter(groups))
+            if len(info[key]["keys"]) == len(dims):
+                return self._single(key[0], info[key], dims, measures, sorts, plan)
         return self._multi(info, dims, measures, filters, sorts, plan)
 
     def _name_outputs(self, dims: list[Dim], measures: list[MeasureSpec]):
@@ -263,11 +329,47 @@ class QueryBuilder:
             m.out = name
             used.add(name.lower())
 
+    def _window_info(self, info, dims) -> dict | None:
+        """One GROUP BY with window totals is enough when every aggregate is on one table that reaches all the
+        visual's columns, no filter has to be dropped (the WHERE is shared), and each total can be re-added
+        from the groups (SUM, COUNT, MIN, MAX; not a distinct count or an average)."""
+        tables = {inf["table"] for inf in info.values()}
+        if len(tables) != 1:
+            return None
+        t = tables.pop()
+        reach = self._reach(t)
+        if not all(d.table in reach for d in dims):
+            return None
+        filters = None
+        for inf in info.values():
+            if inf["dropped"]:
+                return None
+            if filters is not None and inf["filters"] != filters:
+                return None
+            filters = inf["filters"]
+            if inf["ignore"] is not None and any(a.distinct or a.func not in REAGG for a in inf["aggs"]):
+                return None
+        windows = {repr(a): inf["keys"] for inf in info.values() if inf["ignore"] is not None for a in inf["aggs"]}
+        return {"table": t, "aggs": [a for inf in info.values() for a in inf["aggs"]], "keys": list(dims),
+                # the GROUP BY keeps every visual column, including the ones a total removes
+                "filters": filters, "needed": set().union({d.table for d in dims},
+                                                          *(inf["needed"] for inf in info.values())),
+                "windows": windows}
+
+    def _window(self, a: Agg, keys: list, al: _Aliases) -> exp.Expression:
+        """SUM(SUM(x)) OVER (PARTITION BY kept columns): the total of the groups that share the kept columns."""
+        inner = self._renderer(al).agg(a)
+        return exp.Window(this=REAGG[a.func](this=inner),
+                          partition_by=[column(d.column, al(d.table)) for d in keys])
+
     # ---- single table: one GROUP BY -------------------------------------------------------------
     def _single(self, t, inf, dims, measures, sorts, plan: QueryPlan) -> QueryPlan:
         al = _Aliases()
         al(t)
-        rnd = self._renderer(al)
+        windows = inf.get("windows") or {}
+        rnd = Renderer(self.dialect, col_fn=lambda c: column(c.column, al(c.table)),
+                       agg_fn=lambda a: self._window(a, windows[repr(a)], al) if repr(a) in windows else None,
+                       scalar_fn=lambda s: self._scalar(s, al))
         cols = []
         group = []
         for d in dims:
@@ -291,7 +393,7 @@ class QueryBuilder:
                                                              al(d.table)),
                             lambda m: column(m.out))
         if dims and measures and all(can_be_null(m.ir) for m in measures):
-            if len(measures) == 1:
+            if len(measures) == 1 and not windows:      # HAVING cannot hold a window function
                 sel = sel.having(not_null(rnd.r(measures[0].ir)))
             else:
                 inner = sel
@@ -303,18 +405,20 @@ class QueryBuilder:
         if order:
             sel = sel.order_by(*order)
         plan.form = "single"
+        if windows:
+            plan.notes.append("Values that remove filters (ALL / REMOVEFILTERS / ALLSELECTED) are window totals "
+                              "over the grouped rows: OVER (PARTITION BY the columns they keep).")
         plan.sql = sel.sql(dialect=self.dialect, pretty=True)
         return plan
 
     # ---- several grains: one CTE per aggregated table ---------------------------------------------
-    def _multi(self, info, dims, measures, filters, sorts, plan: QueryPlan) -> QueryPlan:
-        al = _Aliases()
-        for t in info:
-            al(t)
+    def _group_ctes(self, info, al: _Aliases, plan: QueryPlan):
+        """One grouped CTE per (table, removed filters): [(name, table, info, select)], {repr(agg): (cte, col)}."""
         ctes, agg_cols = [], {}
-        for i, (t, inf) in enumerate(info.items(), start=1):
+        for i, inf in enumerate(info.values(), start=1):
+            t = inf["table"]
             rnd = self._renderer(al)
-            name = f"g{i}_{snake(t)}"
+            name = f"g{i}_{snake(t)}" + ("_total" if inf["ignore"] is not None else "")
             cols, group = [], []
             for d in inf["keys"]:
                 cols.append(exp.alias_(column(d.column, al(d.table)), d.out) if d.out != d.column
@@ -335,24 +439,68 @@ class QueryBuilder:
             if group:
                 sel = sel.group_by(*group)
             ctes.append((name, t, inf, sel))
-        # base CTE: covers the most dimensions; prefer a fact table on ties
-        base = max(ctes, key=lambda c: (len(c[2]["keys"]), not self.graph.is_dimension(c[1]), -ctes.index(c)))
+        return ctes, agg_cols
+
+    def _multi(self, info, dims, measures, filters, sorts, plan: QueryPlan) -> QueryPlan:
+        al = _Aliases()
+        for inf in info.values():
+            al(inf["table"])
+        ctes, agg_cols = self._group_ctes(info, al, plan)
+        # base CTE: covers the most dimensions; prefer a plain aggregate (not a total), then a fact table
+        base = max(ctes, key=lambda c: (len(c[2]["keys"]), c[2]["ignore"] is None, not self.graph.is_dimension(c[1]),
+                                        -ctes.index(c)))
+        full = [c for c in ctes if dims and len(c[2]["keys"]) == len(dims)]
+        if plan.over and len(full) > 1:
+            # a rolling / to-date value can have a value on rows no other aggregate has (a month with no sales):
+            # take the rows from every CTE grouped by all the visual's columns
+            out_cols = [d.out for d in dims] + [d.sort_out for d in dims if d.sort_by]
+            union = None
+            for c in full:
+                part = exp.select(*[column(x, c[0]) for x in out_cols]).from_(exp.to_table(c[0]))
+                union = part if union is None else exp.union(union, part, distinct=True)
+            base = ("r0_rows", None, {"keys": list(dims), "ignore": None, "table": None}, union)
+            ctes.append(base)
         # columns no measure table reaches: Power BI repeats each measure value for every member, which is
         # a CROSS JOIN with that table's distinct values
         unrelated: dict[str, list] = {}
         for d in dims:
             if not any(d in c[2]["keys"] for c in ctes):
                 unrelated.setdefault(d.table, []).append(d)
-        members = [(f"u{i}_{snake(t)}", t, self._members(t, ds, filters, plan))
+        # a column a total removes can share its table with columns the base keeps (ALLEXCEPT(Store,
+        # Store[Region]) by Region and Size): its values then come with those columns (the combinations that
+        # exist in that table) and join on them, instead of a cross join
+        with_base = {t: [d for d in dims if d.table == t and d in base[2]["keys"]] for t in unrelated}
+        members = [(f"u{i}_{snake(t)}", t, self._members(t, [d for d in dims if d in ds or d in with_base[t]],
+                                                          filters, plan))
                    for i, (t, ds) in enumerate(unrelated.items(), start=1)]
         member_of = {d.table: name for name, t, _ in members for d in unrelated[t]}
         missing = [d for d in dims if d not in base[2]["keys"] and d.table not in member_of]
         if missing:
             plan.reviews.append("dimensions " + ", ".join(f"{d.table}[{d.column}]" for d in missing)
                                 + " are not related to the measure tables: add a dimension scaffold")
+        over_ctes, over_joins, over_cols = self._over_ctes(measures, dims, filters, ctes, agg_cols, al, plan)
+        over_src, unjoinable = {}, set()
+        for name, keys in over_joins:
+            srcs = [base[0] if d in base[2]["keys"] else member_of.get(d.table) for d in keys]
+            if any(s is None for s in srcs):
+                unjoinable.add(name)
+                plan.reviews.append("a rolling / to-date value is grouped by a column the visual's rows do not "
+                                    "have: check the joins by hand")
+            over_src[name] = list(zip(keys, srcs))
+
+        def over_fn(n):
+            if repr(n) not in over_cols:
+                return None
+            name, col = over_cols[repr(n)]
+            if name in unjoinable:
+                e = exp.Null()
+                e.add_comments([" REVIEW: rolling / to-date value that cannot be joined to the rows "])
+                return e
+            return column(col, name)
+
         rnd = Renderer(self.dialect, col_fn=lambda c: column(c.column, al(c.table)),
                        agg_fn=lambda a: column(agg_cols[repr(a)][1], agg_cols[repr(a)][0]) if repr(a) in agg_cols else None,
-                       scalar_fn=lambda s: self._scalar(s, al))
+                       scalar_fn=lambda s: self._scalar(s, al), over_fn=over_fn)
         cols, src_of = [], {}
         for d in dims:
             src = base[0] if d in base[2]["keys"] else next((c[0] for c in ctes if d in c[2]["keys"]),
@@ -369,12 +517,24 @@ class QueryBuilder:
                 continue
             shared = [d for d in inf["keys"] if d in base[2]["keys"]]
             if shared:
-                on = self._and([exp.EQ(this=column(d.out, base[0]), expression=column(d.out, name)) for d in shared])
+                on = self._and([self._key_eq(column(d.out, base[0]), column(d.out, name)) for d in shared])
                 sel = sel.join(exp.to_table(name), on=on, join_type="left")
             else:
                 sel = sel.join(exp.to_table(name), join_type="cross")
-        for name, _, _ in members:
-            sel = sel.join(exp.to_table(name), join_type="cross")
+        for name, t, _ in members:
+            if with_base[t]:
+                on = self._and([self._key_eq(column(d.out, base[0]), column(d.out, name)) for d in with_base[t]])
+                sel = sel.join(exp.to_table(name), on=on)
+            else:
+                sel = sel.join(exp.to_table(name), join_type="cross")
+        for name, _ in over_joins:
+            if name in unjoinable:
+                continue
+            if over_src[name]:
+                on = self._and([self._key_eq(column(d.out, src), column(d.out, name)) for d, src in over_src[name]])
+                sel = sel.join(exp.to_table(name), on=on, join_type="left")
+            else:
+                sel = sel.join(exp.to_table(name), join_type="cross")
         if dims and all(can_be_null(m.ir) for m in measures):
             sel = sel.where(_or([not_null(e.copy()) for _, e in meas]))
         order = self._order(sorts,
@@ -385,13 +545,110 @@ class QueryBuilder:
             sel = sel.order_by(*order)
         for name, _, _, cte_sel in ctes:
             sel = sel.with_(name, as_=cte_sel)
+        for name, o_sel in over_ctes:
+            sel = sel.with_(name, as_=o_sel)
         for name, _, m_sel in members:
             sel = sel.with_(name, as_=m_sel)
         plan.form = "multi-grain"
-        plan.notes.append("Aggregates come from different tables (" + ", ".join(info) + "): each is computed at its "
-                          "own grain in a CTE and joined on the shared dimensions, so nothing is double counted.")
+        tables = list(dict.fromkeys(inf["table"] for inf in info.values()))
+        if len(tables) > 1:
+            plan.notes.append("Aggregates come from different tables (" + ", ".join(tables) + "): each is computed at "
+                              "its own grain in a CTE and joined on the shared dimensions, so nothing is double counted.")
+        if any(inf["ignore"] is not None for inf in info.values()):
+            plan.notes.append("Values that remove filters (ALL / REMOVEFILTERS) are computed in their own CTE.")
         plan.sql = sel.sql(dialect=self.dialect, pretty=True)
         return plan
+
+    def _over_ctes(self, measures, dims, filters, ctes, agg_cols, al: _Aliases, plan: QueryPlan):
+        """Two CTEs per rolling / to-date value (OverValues):
+          v<j>: the measure grouped by the visual's columns it keeps and by the iterated column (`ov_value`),
+                without the filters each per-value evaluation replaces;
+          o<j>: each visual cell (the CTE that holds the cell's own MAX(col) ...) joined to the values in range,
+                combined with the iterator's function (AVG for AVERAGEX ...).
+        Returns ([(name, select)], [(o name, keys)], {repr(node): (o name, column)})."""
+        overs = {}
+        for m in measures:
+            for x in walk(m.ir):
+                if isinstance(x, OverValues):
+                    overs.setdefault(repr(x), x)
+        keys_of = {name: inf["keys"] for name, _, inf, _ in ctes}
+        out, joins, cols = [], [], {}
+        for j, ov in enumerate(overs.values(), start=1):
+            anchors = aggs_in(ov.cond)
+            homes = {agg_cols[repr(a)][0] for a in anchors if repr(a) in agg_cols}
+            if not anchors or len(homes) != 1 or any(repr(a) not in agg_cols for a in anchors):
+                plan.reviews.append(f"the range of a rolling / to-date value over {ov.col.table}[{ov.col.column}] "
+                                    f"mixes tables: check by hand")
+                continue
+            a_name = homes.pop()
+            t, reach = ov.table, self._reach(ov.table)
+            kept = [d for d in dims if d.table in reach and not ov.drop.covers(d.table, d.column)]
+            flt = []
+            for f in filters:
+                fcols = cols_in(f.ir)
+                if not {c.table for c in fcols} <= reach:
+                    continue
+                covered = [c for c in fcols if ov.drop.covers(c.table, c.column)]
+                if not covered:
+                    flt.append(f)
+                elif len(covered) < len(fcols):
+                    plan.reviews.append(f"filter {f.text} is only partly replaced by the values of "
+                                        f"{ov.col.table}[{ov.col.column}]: check by hand")
+            needed = ({d.table for d in kept} | {c.table for f in flt for c in cols_in(f.ir)}
+                      | {c.table for c in cols_in(ov.inner)} | {ov.col.table}) & reach
+            for d in dims:
+                if ov.drop.covers(d.table, d.column) and d.sort_by and not ov.drop.covers(d.table, d.sort_by):
+                    plan.reviews.append(f"{d.table}[{d.column}] is sorted by {d.sort_by}: Power BI also groups by "
+                                        f"{d.sort_by}, so each value of a rolling / to-date measure keeps that filter; "
+                                        f"check the value by hand")
+            used = [(d.table, d.column) for d in dims] + [(d.table, d.sort_by) for d in dims if d.sort_by] \
+                + [(c.table, c.column) for f in filters for c in cols_in(f.ir)]
+            unsure = sorted({f"{t2}[{c2}]" for t2, c2 in used if t2 in ov.unsure and (t2, c2) != (ov.col.table, ov.col.column)
+                             and (t2, c2) not in ov.safe})
+            if unsure:
+                plan.reviews.append(f"{', '.join(unsure)} filters the date table of a rolling / to-date value: Power "
+                                    f"BI may keep or remove that filter for each date (it depends on the date table "
+                                    f"settings), check the value in Power BI")
+            # a count over no matching rows is 0 in SQL but BLANK in DAX, which AVERAGEX & co skip
+            rnd = Renderer(self.dialect, col_fn=lambda c: column(c.column, al(c.table)),
+                           agg_fn=lambda a: exp.Nullif(this=self._renderer(al).agg(a), expression=literal(0))
+                           if a.func == "COUNT" else None)
+            vname, oname = f"v{j}_{snake(t)}", f"o{j}_{snake(t)}"
+            vcols = [exp.alias_(column(d.column, al(d.table)), d.out) if d.out != d.column
+                     else column(d.column, al(d.table)) for d in kept]
+            group = [column(d.column, al(d.table)) for d in kept] + [column(ov.col.column, al(ov.col.table))]
+            vcols += [exp.alias_(column(ov.col.column, al(ov.col.table)), "ov_value"),
+                      exp.alias_(rnd.r(ov.inner), "ov_x")]
+            vsel = self._from(exp.select(*vcols), t, needed, al, plan)
+            where = self._and([rnd.r(f.ir) for f in flt])
+            if where is not None:
+                vsel = vsel.where(where)
+            vsel = vsel.group_by(*group)
+            a_keys = keys_of[a_name]
+            shared = [d for d in kept if d in a_keys]
+            v_only = [d for d in kept if d not in a_keys]
+            crnd = Renderer(self.dialect,
+                            col_fn=lambda c, ov=ov, vname=vname: column("ov_value", vname) if c == ov.col
+                            else column(c.column, al(c.table)),
+                            agg_fn=lambda a, a_name=a_name: column(agg_cols[repr(a)][1], a_name)
+                            if repr(a) in agg_cols else None)
+            on = self._and([self._key_eq(column(d.out, a_name), column(d.out, vname)) for d in shared]
+                           + [crnd.r(ov.cond)])
+            x = column("ov_x", vname)
+            combined = exp.Count(this=x) if ov.func == "COUNT" else {"SUM": exp.Sum, "AVG": exp.Avg, "MIN": exp.Min,
+                                                                     "MAX": exp.Max, "MEDIAN": exp.Median}[ov.func](this=x)
+            okeys = [column(d.out, a_name) for d in a_keys] + [column(d.out, vname) for d in v_only]
+            osel = exp.select(*okeys, exp.alias_(combined, "ov_result")).from_(exp.to_table(a_name)) \
+                .join(exp.to_table(vname), on=on)
+            if okeys:
+                osel = osel.group_by(*[k.copy() for k in okeys])
+            out += [(vname, vsel), (oname, osel)]
+            joins.append((oname, list(a_keys) + v_only))
+            cols[repr(ov)] = (oname, "ov_result")
+            plan.notes.append(f"{oname}: for each row, the values of {ov.col.table}[{ov.col.column}] in range (from "
+                              f"{vname}, grouped by {ov.col.column} without filters on {ov.drop.fields()}), combined "
+                              f"with {ov.func}.")
+        return out, joins, cols
 
     # ---- no measures: distinct list (slicers) -------------------------------------------------------------
     def _distinct(self, dims, filters, sorts, plan: QueryPlan) -> QueryPlan:
@@ -485,6 +742,19 @@ def can_be_null(n) -> bool:
     if isinstance(n, Scalar):
         return can_be_null(n.expr)
     return True
+
+
+def _total_without_data(n) -> bool:
+    """Can this measure have a value on a row that has no data of its own, because of a total that removes
+    filters? DIVIDE([Total], [All Total]) cannot (blank numerator), [All Total] alone can."""
+    from .ir import children
+    if isinstance(n, Agg):
+        return n.ignore is not None
+    if isinstance(n, SafeDiv):
+        return _total_without_data(n.num) or (n.alt is not None and _total_without_data(n.alt))
+    if isinstance(n, Bin) and n.op in ("*", "/"):
+        return _total_without_data(n.left) and _total_without_data(n.right)
+    return any(_total_without_data(c) for c in children(n))
 
 
 def _or(conds: list):

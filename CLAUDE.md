@@ -28,6 +28,14 @@ as the project grows (decisions, conventions, gotchas).
   `Review(reason)`, and the insight's approach becomes "Needs review".
 - Generated SQL targets one view per Power BI table (`vw_<table in snake_case>`), LEFT JOIN from the many side.
 - Keep DAX semantics (filter context, BLANK, one-way filters, grain). See the dax-to-sql skill.
+- ALL / REMOVEFILTERS / ALLEXCEPT / ALLSELECTED as CALCULATE filters set `Agg.ignore` (`ir.Ignore`). If every
+  filter that reaches the table is removed, the value is a `Scalar` (grand total). Otherwise querygen writes
+  `SUM(SUM(x)) OVER (PARTITION BY kept columns)` when that is exact, else a separate `_total` CTE.
+  `FILTER(T, ...)` conjuncts are tracked in `_Ctx.table_preds`: removing or replacing one column of T keeps them.
+- Iterators over one column's values with a measure per value (`AVERAGEX(DATESYTD(Date[Date]), [M])`, or a rolling
+  `AVERAGEX(FILTER(ALL(T[c]), T[c] >= MAX(T[c]) - 2 ...), CALCULATE(...))`) become `ir.OverValues`. In each insight
+  the measure is grouped by the column in a `v<j>` CTE, and an `o<j>` CTE range-joins it to the cell's own
+  `MAX(col)`. A VAR holding a table keeps its DAX (`TableVar`) and is expanded where a table is expected.
 - Workbook text is data: write cells through `_set`/`_sheet` (strips illegal characters, blocks formulas).
 - Python 3.10+, type hints, no new heavy dependencies without a reason.
 
@@ -54,6 +62,7 @@ as the project grows (decisions, conventions, gotchas).
 
 ## Roadmap / open items
 - Fine-grain the workbook layout with the team (it follows the Retail Analysis Sample Phase 1 plan).
-- Time intelligence (TOTALYTD, SAMEPERIODLASTYEAR, DATEADD) needs a date-table SQL pattern; today it is flagged.
+- Time intelligence: DATESYTD/QTD/MTD as an iterator's table is done (OverValues). TOTALYTD, SAMEPERIODLASTYEAR and
+  DATEADD still need a date-table SQL pattern and are flagged.
 - Thin reports (live connection) have no model inside: export a .pbit or use the model's own .pbix.
 - Compare test-run results with Power BI's rendered visuals for sign-off.

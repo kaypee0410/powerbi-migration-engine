@@ -106,3 +106,340 @@ def test_unrelated_dimension_in_multi_grain_query_repeats_the_measure(model):
     assert got == sorted((r, mo, round(v, 6)) for r, v in (("East", 65 / 300), ("West", 16 / 120))
                          for mo in ("Jan", "Feb"))
     assert not any("Calendar" in r for r in plan.reviews)
+
+
+# ---- ALL / REMOVEFILTERS / ALLSELECTED / ALLEXCEPT: totals at a coarser grain -------------------------------
+TOTALS = {
+    "All Scenarios": "CALCULATE([Total], ALL(Sales[Scenario]))",
+    "Selected Scenarios": "CALCULATE([Total], ALLSELECTED(Sales[Scenario]))",
+    "Region Share": "DIVIDE([Total], CALCULATE([Total], REMOVEFILTERS(Store[Region])))",
+    "Share Of All": "DIVIDE([Total], CALCULATE([Total], ALL(Sales)))",
+    "Stores All Scenarios": "CALCULATE(DISTINCTCOUNT(Sales[StoreID]), ALL(Sales[Scenario]))",
+    "Region Total": "CALCULATE([Total], ALLEXCEPT(Store, Store[Region]))",
+}
+
+
+def _totals(model, dims, names, filters=(), extra=None, reviews_ok=False, sales_rows=()):
+    """Run measures through the translator and the query builder on the SQLite sample."""
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.graph import RelGraph
+    from pbi_insights.analyze.querygen import Dim, MeasureSpec, QueryBuilder, SortSpec
+    model["measures"] += [{"table": "Sales", "name": n, "dax": d} for n, d in {**TOTALS, **(extra or {})}.items()]
+    graph = RelGraph(model["relationships"])
+    tr = Translator(ModelIndex(model), graph)
+    specs = []
+    for n in names:
+        t = tr.measure(n)
+        assert not t.reviews, (n, t.reviews)
+        specs.append(MeasureSpec(n, "", t.ir))
+    ds = [Dim(t, c, c) for t, c in dims]
+    plan = QueryBuilder(graph, dialect="sqlite").build(ds, specs, list(filters), [SortSpec("dim", d) for d in ds])
+    if reviews_ok:
+        return plan, None
+    assert not plan.reviews, plan.reviews
+    con = sqlite_with_data()
+    con.executemany("INSERT INTO vw_sales VALUES (?, ?, ?, '2026-01-15 00:00:00')", sales_rows)
+    return plan, [tuple(round(x, 6) if isinstance(x, float) else x for x in r) for r in con.execute(plan.sql).fetchall()]
+
+
+def _scenario_is_1():
+    from pbi_insights.analyze.ir import Bin, Col, Lit
+    from pbi_insights.analyze.querygen import FilterSpec
+    return FilterSpec("Sales", "Scenario", Bin("=", Col("Sales", "Scenario"), Lit(1)), "Scenario = 1")
+
+
+def test_all_on_a_grouped_column_is_a_window_total(model):
+    # CALCULATE([Total], ALL(Sales[Scenario])): per region, the total across every scenario
+    plan, got = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["Total", "All Scenarios"])
+    assert plan.form == "single" and "OVER (PARTITION BY" in plan.sql
+    assert got == [("East", 1, 60.0, 65.0), ("East", 2, 5.0, 65.0), ("West", 1, 7.0, 16.0), ("West", 2, 9.0, 16.0)]
+
+
+def test_total_alone_still_lists_the_visual_rows(model):
+    plan, got = _totals(model, [("Sales", "Scenario")], ["All Scenarios"])
+    assert got == [(1, 81.0), (2, 81.0)]
+
+
+def test_all_ignores_a_filter_on_the_removed_column(model):
+    # the Scenario = 1 filter limits the rows, but ALL(Sales[Scenario]) ignores it in the total
+    plan, got = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["Total", "All Scenarios"],
+                        [_scenario_is_1()])
+    assert "_total" in plan.sql
+    assert got == [("East", 1, 60.0, 65.0), ("West", 1, 7.0, 16.0)]
+
+
+def test_allselected_keeps_the_filter(model):
+    plan, got = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["Total", "Selected Scenarios"],
+                        [_scenario_is_1()])
+    assert got == [("East", 1, 60.0, 60.0), ("West", 1, 7.0, 7.0)]
+
+
+def test_removefilters_on_a_dimension_column_gives_the_share(model):
+    plan, got = _totals(model, [("Store", "Region")], ["Region Share"])
+    assert got == [("East", round(65 / 81, 6)), ("West", round(16 / 81, 6))]
+
+
+def test_all_on_the_fact_table_is_a_fixed_total(model):
+    plan, got = _totals(model, [("Store", "Region")], ["Share Of All"], [_scenario_is_1()])
+    assert got == [("East", round(60 / 81, 6)), ("West", round(7 / 81, 6))]
+
+
+def test_distinct_count_total_gets_its_own_cte(model):
+    # COUNT(DISTINCT) does not add up across groups: no window, a separate total
+    plan, got = _totals(model, [("Sales", "Scenario")], ["Stores All Scenarios"])
+    assert plan.form == "multi-grain"
+    assert got == [(1, 3), (2, 3)]
+
+
+def test_allexcept_keeps_only_the_listed_column(model):
+    # Store sizes: 1 Small, 2 Big, 3 Small: the total per region ignores Size
+    plan, got = _totals(model, [("Store", "Region"), ("Store", "Size")], ["Total", "Region Total"])
+    assert got == [("East", "Big", 30.0, 65.0), ("East", "Small", 35.0, 65.0), ("West", "Small", 16.0, 16.0)]
+
+
+def test_removal_that_changes_nothing_in_the_visual_is_a_plain_aggregate(model):
+    plan, got = _totals(model, [("Store", "Region")], ["All Scenarios"])
+    assert "OVER" not in plan.sql and got == [("East", 65.0), ("West", 16.0)]
+
+
+def test_all_on_a_dimension_table_keeps_the_other_dimensions(model):
+    # ALL(Store) removes Region but not Scenario: per scenario, the total over every store
+    TOTALS["All Stores"] = "CALCULATE([Total], ALL(Store))"
+    try:
+        plan, got = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["All Stores"])
+    finally:
+        del TOTALS["All Stores"]
+    assert got == [("East", 1, 67.0), ("East", 2, 14.0), ("West", 1, 67.0), ("West", 2, 14.0)]
+
+
+def test_total_cte_rows_keep_only_existing_combinations_of_one_table(model):
+    # a distinct count cannot be a window: it gets its own CTE by Region. Size comes from Store with Region,
+    # so the rows are the (Region, Size) pairs that exist in Store, not every Region x every Size
+    TOTALS["Stores In Region"] = "CALCULATE(DISTINCTCOUNT(Sales[StoreID]), ALLEXCEPT(Store, Store[Region]))"
+    try:
+        plan, got = _totals(model, [("Store", "Region"), ("Store", "Size")], ["Stores In Region"])
+    finally:
+        del TOTALS["Stores In Region"]
+    assert plan.form == "multi-grain"
+    assert got == [("East", "Big", 2), ("East", "Small", 2), ("West", "Small", 1)]
+
+
+def _store_filter(column, *values):
+    from pbi_insights.analyze.ir import Col, InList, Lit
+    from pbi_insights.analyze.querygen import FilterSpec
+    return FilterSpec("Store", column, InList(Col("Store", column), tuple(Lit(v) for v in values)),
+                      f"{column} in {values}")
+
+
+def test_filter_on_a_table_survives_all_on_one_of_its_columns(model):
+    # FILTER(Store, Region = "East") filters every Store column: ALL(Store[Region]) inside removes only Region,
+    # StoreID / Area / Size still pick the East stores (65, not 81)
+    extra = {"All Regions": "CALCULATE([Total], ALL(Store[Region]))",
+             "East Stores All Regions": 'CALCULATE([All Regions], FILTER(Store, Store[Region] = "East"))',
+             "West": 'CALCULATE([Total], Store[Region] = "West")',
+             "West In East Stores": 'CALCULATE([West], FILTER(Store, Store[Region] = "East"))'}
+    assert _totals(model, [], ["East Stores All Regions"], extra=extra)[1] == [(65.0,)]
+    # a boolean filter does not replace a FILTER(table) either: no store is both, so the value is blank
+    assert _totals(model, [], ["West In East Stores"], extra=extra)[1] == [(None,)]
+
+
+def test_grand_total_alone_on_a_visual_with_rows_is_valid_sql(model):
+    plan, got = _totals(model, [("Store", "Region")], ["Grand"], extra={"Grand": "CALCULATE([Total], ALL(Sales))"})
+    assert got == [("East", 81.0), ("West", 81.0)]
+
+
+def test_allselected_inside_a_grand_total_needs_review(model):
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    model["measures"] += [{"table": "Sales", "name": n, "dax": d} for n, d in {
+        "Sel": "CALCULATE([Total], ALLSELECTED(Sales[Scenario]))", "Sel All": "CALCULATE([Sel], ALL(Sales))"}.items()]
+    from pbi_insights.analyze.graph import RelGraph
+    t = Translator(ModelIndex(model), RelGraph(model["relationships"])).measure("Sel All")
+    assert any("ALLSELECTED" in r for r in t.reviews)
+
+
+def test_totals_are_labelled_and_kept_for_slicers_without_a_selection(model):
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.graph import RelGraph
+    from pbi_insights.analyze.querygen import Dim, MeasureSpec, QueryBuilder
+    plan, _ = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["Total", "All Scenarios"])
+    assert plan.totals
+    # REMOVEFILTERS(Store[Region]) changes nothing as saved on a card, but a user can still pick a Region
+    # in the slicer: keep the total's own SQL so the share stays right then
+    graph = RelGraph(model["relationships"])
+    ir = Translator(ModelIndex(model), graph).measure("Region Share").ir
+    plan = QueryBuilder(graph, dialect="sqlite").build([], [MeasureSpec("Region Share", "", ir)], [], [],
+                                                       filterable=[("Store", "Region")])
+    assert plan.totals
+
+
+def test_removing_one_of_two_filters_on_a_table_needs_review(model):
+    # Power BI narrows Region = West and Size in (Small, Big) to existing pairs (West only has Small) before
+    # ALL(Store[Region]) removes Region, so the total is over Small stores; the SQL cannot see that
+    plan, _ = _totals(model, [], ["All Regions"], [_store_filter("Region", "West"), _store_filter("Size", "Small", "Big")],
+                      extra={"All Regions": "CALCULATE([Total], ALL(Store[Region]))"}, reviews_ok=True)
+    assert any("same table" in r for r in plan.reviews)
+
+
+# ---- iterators over a column's values: rolling windows and period-to-date --------------------------------------
+ROLLING = ("VAR cur = MAX(Sales[Scenario]) "
+           "VAR prev = FILTER(ALL(Sales[Scenario]), Sales[Scenario] >= cur - 1 && Sales[Scenario] <= cur) "
+           "RETURN AVERAGEX(prev, CALCULATE(SUM(Sales[Amount])))")
+
+
+def test_rolling_average_over_a_column_by_its_own_values(model):
+    # totals: scenario 1 = 67, scenario 2 = 14. The window for 2 is {1, 2}: (67 + 14) / 2
+    plan, got = _totals(model, [("Sales", "Scenario")], ["Rolling"], extra={"Rolling": ROLLING})
+    assert plan.over and got == [(1, 67.0), (2, 40.5)]
+
+
+def test_rolling_average_keeps_the_other_columns(model):
+    plan, got = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["Total", "Rolling"],
+                        extra={"Rolling": ROLLING})
+    assert got == [("East", 1, 60.0, 60.0), ("East", 2, 5.0, 32.5), ("West", 1, 7.0, 7.0), ("West", 2, 9.0, 8.0)]
+
+
+def test_rolling_average_ignores_a_filter_on_the_iterated_column(model):
+    # Scenario = 2 sets the current value; the window still reads scenario 1 (FILTER(ALL(...)))
+    from pbi_insights.analyze.ir import Bin, Col, Lit
+    from pbi_insights.analyze.querygen import FilterSpec
+    two = FilterSpec("Sales", "Scenario", Bin("=", Col("Sales", "Scenario"), Lit(2)), "Scenario = 2")
+    assert _totals(model, [], ["Rolling"], [two], extra={"Rolling": ROLLING})[1] == [(40.5,)]
+    assert _totals(model, [("Store", "Region")], ["Rolling"], [two], extra={"Rolling": ROLLING})[1] == \
+        [("East", 32.5), ("West", 8.0)]
+
+
+def _ytd(model, dims, dax="AVERAGEX(DATESYTD(Calendar[Date]), [Total])", sales_days=None, names=("YTD Avg",),
+         cal_end=None, translated=True):
+    """Calendar (Dec 2025 - Mar 2026, Year = YEAR([Date]) as a calculated column, Month a plain column) related to
+    Sales[Day]; returns (plan, rows) of the measure by `dims` on SQLite."""
+    from datetime import date, timedelta
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.graph import RelGraph
+    from pbi_insights.analyze.querygen import Dim, MeasureSpec, QueryBuilder, SortSpec
+    model["tables"].append({"name": "Calendar", "hidden": False, "calculated": False})
+    model["columns"] += [{"table": "Calendar", "column": c, "data_type": t, "dax": x, "sort_by": None}
+                         for c, t, x in (("Date", "Date/time", None), ("Year", "Whole number", "YEAR([Date])"),
+                                         ("Month", "Whole number", None))]
+    model["relationships"].append({"from_table": "Sales", "from_column": "Day", "to_table": "Calendar",
+                                   "to_column": "Date", "from_cardinality": "many", "to_cardinality": "one",
+                                   "cross_filter": "Single", "active": True, "auto_date": False})
+    model["measures"].append({"table": "Sales", "name": "YTD Avg", "dax": dax})
+    graph = RelGraph(model["relationships"])
+    tr = Translator(ModelIndex(model), graph)
+    if not translated:
+        return tr.measure("YTD Avg"), None, None
+    specs = []
+    for n in names:
+        t = tr.measure(n)
+        assert not t.reviews, t.reviews
+        specs.append(MeasureSpec(n, "", t.ir))
+    ds = [Dim(tb, c, c) for tb, c in dims]
+    plan = QueryBuilder(graph, dialect="sqlite").build(ds, specs, [], [SortSpec("dim", d) for d in ds])
+    con = sqlite_with_data()
+    days = sales_days or ["2026-01-15", "2026-02-10", "2026-02-20", "2026-03-05", "2025-12-01", "2026-03-20"]
+    con.execute("DELETE FROM vw_sales")
+    con.executemany("INSERT INTO vw_sales VALUES (?, ?, ?, ?)",
+                    [(s, sc, a, f"{d} 00:00:00") for (s, sc, a), d in zip(conftest_sales(), days)])
+    con.execute("CREATE TABLE vw_calendar (Date TEXT, Year INTEGER, Month INTEGER)")
+    d, rows = date(2025, 12, 1), []
+    while d <= (cal_end or date(2026, 3, 31)):
+        rows.append((f"{d} 00:00:00", d.year, d.month))
+        d += timedelta(days=1)
+    con.executemany("INSERT INTO vw_calendar VALUES (?, ?, ?)", rows)
+    return plan, [tuple(round(x, 6) if isinstance(x, float) else x for x in r) for r in con.execute(plan.sql).fetchall()]
+
+
+def test_year_to_date_average_by_year(model):
+    # AVERAGEX(DATESYTD(Calendar[Date]), [Total]): the average daily total from 1 January to the year's last date.
+    # A Year column that is YEAR([Date]) gives the same answer whether or not Power BI keeps its filter per date
+    plan, got = _ytd(model, [("Calendar", "Year")])
+    assert not plan.reviews, plan.reviews
+    assert got == [(2025, 7.0), (2026, 14.8)]
+
+
+def test_year_to_date_average_by_month_needs_review_but_runs(model):
+    # by Month, the answer depends on whether Power BI keeps the Month filter for each date: flagged. The SQL
+    # follows the "removes every filter on the date table" reading
+    plan, got = _ytd(model, [("Calendar", "Year"), ("Calendar", "Month")])
+    assert any("date table" in r for r in plan.reviews)
+    assert got == [(2025, 12, 7.0), (2026, 1, 10.0), (2026, 2, round(35 / 3, 6)), (2026, 3, 14.8)]
+
+
+def conftest_sales():
+    from conftest import SALES_ROWS
+    return SALES_ROWS
+
+
+def _translate(model, **measures):
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.graph import RelGraph
+    model["measures"] += [{"table": "Sales", "name": n, "dax": d} for n, d in measures.items()]
+    tr = Translator(ModelIndex(model), RelGraph(model["relationships"]))
+    return {n: tr.measure(n) for n in measures}
+
+
+def test_table_variable_under_another_calculate_needs_review(model):
+    # DAX evaluates VAR t once, where it is defined; re-reading its DAX under CALCULATE(..., Scenario = 2) would
+    # filter the table again
+    t = _translate(model, X="VAR t = FILTER(Sales, Sales[Amount] > 8) RETURN CALCULATE(COUNTROWS(t), Sales[Scenario] = 2)")
+    assert any("table variable" in r for r in t["X"].reviews)
+
+
+def test_iterated_measure_that_is_not_blank_without_data_needs_review(model):
+    # DAX averages a 0 for every value without data; the SQL only sees values with data
+    t = _translate(model, Z="SUM(Sales[Amount]) + 0", R=ROLLING.replace("CALCULATE(SUM(Sales[Amount]))", "[Z]"))
+    assert any("not blank where there is no data" in r for r in t["R"].reviews)
+
+
+def test_iterated_count_is_blank_not_zero(model):
+    # rows over 15: scenario 1 has 2 (20, 30), scenario 2 none (BLANK, skipped): the window for 2 is just 2
+    rolling = ROLLING.replace("CALCULATE(SUM(Sales[Amount]))", "CALCULATE(COUNTROWS(Sales), Sales[Amount] > 15)")
+    assert _totals(model, [("Sales", "Scenario")], ["R"], extra={"R": rolling})[1] == [(1, 2.0), (2, 2.0)]
+
+
+def test_condition_with_calculate_inside_the_window_needs_review(model):
+    t = _translate(model, R="VAR cur = MAX(Sales[Scenario]) RETURN AVERAGEX(FILTER(ALL(Sales[Scenario]), "
+                            "CALCULATE(SUM(Sales[Amount])) > 20 && Sales[Scenario] <= cur), [Total])")
+    assert any("CALCULATE or a measure in the FILTER condition" in r for r in t["R"].reviews)
+
+
+def test_window_under_a_table_filter_needs_review(model):
+    t = _translate(model, R=ROLLING, W="CALCULATE([R], FILTER(Sales, Sales[Amount] > 6))")
+    assert any("FILTER(table" in r for r in t["W"].reviews)
+
+
+def test_blank_member_joins_in_the_window(model):
+    # store 9 is not in Store: its rows are the (Blank) region. Scenario 1 = 100, scenario 2 = 50
+    plan, got = _totals(model, [("Store", "Region"), ("Sales", "Scenario")], ["R"], extra={"R": ROLLING},
+                        sales_rows=[(9, 1, 100.0), (9, 2, 50.0)])
+    assert (None, 1, 100.0) in got and (None, 2, 75.0) in got
+
+
+def test_rows_with_only_a_to_date_value_are_kept(model):
+    from datetime import date
+    # April has no sales of its own, but its YTD average is 14.8
+    plan, got = _ytd(model, [("Calendar", "Year"), ("Calendar", "Month")], names=("Total", "YTD Avg"),
+                     cal_end=date(2026, 4, 30))
+    assert (2026, 4, None, 14.8) in got
+
+
+def test_date_arithmetic_in_a_window_needs_review(model):
+    t, _, _ = _ytd(model, [], dax="VAR d = MAX(Calendar[Date]) RETURN AVERAGEX(FILTER(ALL(Calendar[Date]), "
+                                  "Calendar[Date] > d - 40 && Calendar[Date] <= d), [Total])", translated=False)
+    assert any("date arithmetic" in r for r in t.reviews)
+
+
+def test_to_date_value_by_a_column_its_date_table_cannot_reach_still_runs(model):
+    # Region is not on the calendar: the rows are Region x Month, the value joins through the region list.
+    # March: 1 Jan - 31 Mar 2026; West's only sale in it is the 9 of 20 March
+    plan, got = _ytd(model, [("Store", "Region"), ("Calendar", "Month")])
+    assert got == [("East", 1, 10.0), ("East", 2, round(35 / 3, 6)), ("East", 3, 16.25), ("West", 3, 9.0),
+                   ("West", 12, 7.0)]
+
+
+def test_outer_filter_on_the_fact_does_not_reach_the_last_date(model):
+    # Sales[StoreID] = 1 cannot filter Calendar, so the year's last date is still the calendar's
+    plan, got = _ytd(model, [("Calendar", "Year")],
+                     dax="CALCULATE(AVERAGEX(DATESYTD(Calendar[Date]), [Total]), Sales[StoreID] = 1)")
+    assert not plan.reviews, plan.reviews
+    assert got == [(2026, round(35 / 3, 6))]
