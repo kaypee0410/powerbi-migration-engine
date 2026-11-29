@@ -94,7 +94,13 @@ class ToolFormula:
             if t == "tableau":
                 return "{FIXED : " + inner + "}"
             return inner
-        if isinstance(n, (Review, Star)) or type(n).__name__ == "OverValues":
+        if type(n).__name__ == "OverRows" and n.kind in ("RANK", "DENSE_RANK") and t in ("tableau", "quicksight"):
+            # a table calculation: set it to compute along the ranked field
+            m = self.r(n.order)
+            if t == "tableau":
+                return f"{'RANK_DENSE' if n.kind == 'DENSE_RANK' else 'RANK'}({m}, 'desc')"
+            return f"{'denseRank' if n.kind == 'DENSE_RANK' else 'rank'}([{m} DESC])"
+        if isinstance(n, (Review, Star)) or type(n).__name__ in ("OverValues", "OverRows"):
             raise _Unsupported()
         raise _Unsupported()
 

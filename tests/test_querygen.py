@@ -443,3 +443,88 @@ def test_outer_filter_on_the_fact_does_not_reach_the_last_date(model):
                      dax="CALCULATE(AVERAGEX(DATESYTD(Calendar[Date]), [Total]), Sales[StoreID] = 1)")
     assert not plan.reviews, plan.reviews
     assert got == [(2026, round(35 / 3, 6))]
+
+
+# ---- RANKX and the Pareto pattern: windows over the visual's rows ---------------------------------------------
+PARETO = {
+    "Store Rank": "RANKX(ALLSELECTED(Store[StoreID]), [Total], , DESC, DENSE)",
+    "Skip Rank": "RANKX(ALLSELECTED(Store[StoreID]), [Total])",
+    # SKIP rank and no tie-break: TOPN keeps every row tied at the rank, which is the RANGE running sum exactly
+    "Cum Pct": "VAR r = [Skip Rank] VAR T = ADDCOLUMNS(ALLSELECTED(Store[StoreID]), \"@Amt\", [Total]) "
+               "VAR cum = SUMX(TOPN(r, T, [@Amt], DESC), [@Amt]) "
+               "VAR tot = SUMX(T, [@Amt]) RETURN DIVIDE(cum, tot)",
+    # the QI shape: a DENSE rank and a tie-break column keep exactly `rank` rows, which differs below a tie
+    "Cum Pct Dense": "VAR r = [Store Rank] VAR T = ADDCOLUMNS(ALLSELECTED(Store[StoreID]), \"@Amt\", [Total]) "
+                     "VAR cum = SUMX(TOPN(r, T, [@Amt], DESC, Store[StoreID], ASC), [@Amt]) "
+                     "VAR tot = SUMX(T, [@Amt]) RETURN DIVIDE(cum, tot)",
+}
+
+
+def test_rankx_is_a_rank_over_the_rows(model):
+    # store totals: 1 = 35, 2 = 30, 3 = 16 (store 4 has no sales)
+    plan, got = _totals(model, [("Store", "StoreID")], ["Total", "Store Rank"], extra=PARETO)
+    assert plan.ranked and "DENSE_RANK() OVER" in plan.sql
+    assert got == [(1, 35.0, 1), (2, 30.0, 2), (3, 16.0, 3)]
+
+
+def test_rankx_ranks_within_the_other_columns(model):
+    plan, got = _totals(model, [("Store", "Region"), ("Store", "StoreID")], ["Store Rank"], extra=PARETO)
+    assert got == [("East", 1, 1), ("East", 2, 2), ("West", 3, 1)]
+
+
+def test_pareto_cumulative_share(model):
+    plan, got = _totals(model, [("Store", "StoreID")], ["Total", "Cum Pct"], extra=PARETO)
+    assert got == [(1, 35.0, round(35 / 81, 6)), (2, 30.0, round(65 / 81, 6)), (3, 16.0, 1.0)]
+
+
+def test_pareto_with_a_dense_rank_and_a_tie_break_is_flagged_but_keeps_its_sql(model):
+    t = _translate(model, **PARETO)["Cum Pct Dense"]
+    assert any("no two StoreID values have the same measure value" in r for r in t.reviews)
+    from pbi_insights.analyze.ir import OverRows, walk
+    assert any(isinstance(x, OverRows) and x.kind == "RUNNING_SUM" for x in walk(t.ir))
+
+
+def test_rank_cases_the_rows_cannot_reproduce_need_review(model):
+    t = _translate(model, **{**PARETO, "Asc": "RANKX(ALLSELECTED(Store[StoreID]), [Total], , ASC)",
+                             "Plus One": "RANKX(ALLSELECTED(Store[StoreID]), [Total] + 1)",
+                             "Z": "SUM(Sales[Amount]) + 1", "Rank Z": "RANKX(ALLSELECTED(Store[StoreID]), [Z])",
+                             "Filtered": "CALCULATE([Store Rank], Store[StoreID] = 3)",
+                             "Rank Of Rank": "RANKX(ALLSELECTED(Store[StoreID]), [Store Rank])"})
+    assert any("ascending" in r for r in t["Asc"].reviews)
+    assert any("not blank where there is no data" in r for r in t["Rank Z"].reviews)
+    assert any("CALCULATE filters" in r for r in t["Filtered"].reviews)
+    assert any("itself a rank" in r for r in t["Rank Of Rank"].reviews)
+    assert t["Plus One"].reviews        # [Total] + 1 is an expression, not a measure: no context transition
+
+
+def test_rank_of_a_share_does_not_nest_windows(model):
+    # the share's total is its own CTE (a window inside the rank's ORDER BY is invalid SQL)
+    extra = {**PARETO, "Share": "DIVIDE([Total], CALCULATE([Total], ALLSELECTED(Store[StoreID])))",
+             "Share Rank": "RANKX(ALLSELECTED(Store[StoreID]), [Share], , DESC, DENSE)"}
+    plan, got = _totals(model, [("Store", "StoreID")], ["Share", "Share Rank"], extra=extra)
+    assert got == [(1, round(35 / 81, 6), 1), (2, round(30 / 81, 6), 2), (3, round(16 / 81, 6), 3)]
+
+
+def test_pareto_with_rolling_values_runs_in_the_cte_form(model):
+    # the ranked measure is a rolling average (its own CTEs): the window sits in the final select
+    extra = {**PARETO, "Rolling": ROLLING,
+             "Rolling Rank": "RANKX(ALLSELECTED(Sales[Scenario]), [Rolling], , DESC, DENSE)"}
+    plan, got = _totals(model, [("Sales", "Scenario")], ["Rolling", "Rolling Rank"], extra=extra)
+    assert got == [(1, 67.0, 1), (2, 40.5, 2)]
+
+
+def test_rankx_needs_review_when_it_cannot_be_a_window(model):
+    from pbi_insights.analyze.ir import Bin, Col, Lit
+    from pbi_insights.analyze.querygen import FilterSpec
+    extra = {**PARETO, "All Rank": "RANKX(ALL(Store[StoreID]), [Total])",
+             "Clash": "SUMX(ADDCOLUMNS(ALLSELECTED(Store[StoreID]), \"Total\", [TY]), [Total])"}
+    # not grouped by the ranked column
+    plan, _ = _totals(model, [("Store", "Region")], ["Store Rank"], extra=extra, reviews_ok=True)
+    assert any("not grouped by" in r for r in plan.reviews)
+    # ALL also ranks the stores a filter removes
+    one_two = FilterSpec("Store", "StoreID", Bin("<", Col("Store", "StoreID"), Lit(3)), "StoreID < 3")
+    plan, _ = _totals(model, [("Store", "StoreID")], ["All Rank"], [one_two], extra=extra, reviews_ok=True)
+    assert any("ALL(Store[StoreID])" in r for r in plan.reviews)
+    # [Total] in the row is the added column or the measure [Total]: ambiguous
+    t = _translate(model, **{k: v for k, v in extra.items() if k == "Clash"})
+    assert any("same name as the measure" in r for r in t["Clash"].reviews)

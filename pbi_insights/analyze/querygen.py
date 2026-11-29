@@ -18,11 +18,13 @@ import sqlglot
 from sqlglot import exp
 
 from .graph import RelGraph
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Lit, Null, OverValues, Review, SafeDiv, Scalar, Un, aggs_in,
-                 cols_in, map_aggs, reviews_in, walk)
-from .sqlrender import REAGG, Renderer, column, literal, not_null, snake, table_ref
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Lit, Null, OverRows, OverValues, Review, SafeDiv, Scalar, Un,
+                 aggs_in, cols_in, map_aggs, reviews_in, walk)
+from .sqlrender import REAGG, Renderer, column, rows_window, literal, not_null, snake, table_ref
 
 DEFAULT_VIEW_PREFIX = "vw_"
+# dialects with a native null-safe equality (IS NOT DISTINCT FROM / IS / <=>)
+NULL_SAFE_EQ = {"sqlite", "spark", "databricks", "postgres", "snowflake", "bigquery", "mysql", "duckdb"}
 
 
 @dataclass
@@ -68,6 +70,7 @@ class QueryPlan:
     reviews: list = field(default_factory=list)
     totals: bool = False      # has values that remove filters (ALL / REMOVEFILTERS / ALLSELECTED)
     over: bool = False        # has rolling / period-to-date values (an iterator over a column's values)
+    ranked: bool = False      # has windows over the rows (RANKX, running totals)
 
 
 class Naming:
@@ -164,9 +167,13 @@ class QueryBuilder:
         where = self._and([self._renderer(al).r(f.ir) for f in flt])
         return sel.where(where) if where is not None else sel
 
-    @staticmethod
-    def _key_eq(a: exp.Expression, b: exp.Expression) -> exp.Expression:
-        """Join two grouped CTEs on a dimension, blank member included: (a = b OR (a IS NULL AND b IS NULL))."""
+    def _key_eq(self, a: exp.Expression, b: exp.Expression) -> exp.Expression:
+        """Join two grouped CTEs on a dimension, blank member included. The native null-safe equality (IS NOT
+        DISTINCT FROM, SQLite IS, MySQL <=>) keeps hash / index joins; an OR condition forces a nested loop, which
+        made a 5-column join take seconds. SQL Server before 2022, Redshift and Oracle lack it: there the
+        (a = b OR (a IS NULL AND b IS NULL)) form, which SQL Server recognises in joins."""
+        if self.dialect in NULL_SAFE_EQ:
+            return exp.NullSafeEQ(this=a, expression=b)
         both_null = exp.And(this=exp.Is(this=a.copy(), expression=exp.Null()),
                             expression=exp.Is(this=b.copy(), expression=exp.Null()))
         return exp.Paren(this=exp.Or(this=exp.EQ(this=a, expression=b), expression=exp.Paren(this=both_null)))
@@ -221,11 +228,22 @@ class QueryBuilder:
     def build(self, dims: list[Dim], measures: list[MeasureSpec], filters: list[FilterSpec],
               sorts: list[SortSpec], filterable=()) -> QueryPlan:
         plan = QueryPlan()
+        self._filterable = list(filterable)
         self._name_outputs(dims, measures)
         for m in measures:
             plan.reviews += [r for r in reviews_in(m.ir) if r not in plan.reviews]
         if not measures:
             return self._distinct(dims, filters, sorts, plan)
+        if any(isinstance(x, OverRows) for m in measures for x in walk(m.ir)):
+            plan.ranked = True
+            plan.notes.append("Ranks and running totals are windows over the visual's rows. Power BI also lists the "
+                              "values with no data when a rank, a running total or a constant is shown; this query "
+                              "lists the rows that have data.")
+            if self._filterable:
+                plan.notes.append("The ranks are computed in the dataset: a filter added later in the BI tool (for "
+                                  "example on " + ", ".join(f"{t}[{c}]" for t, c in self._filterable[:3]) + ") does "
+                                  "not re-rank the rows. Use the tool's table calculation (rank, running total) if "
+                                  "users filter the visual.")
         # copies keep `out`, which is all a measure sort refers to
         measures = [replace(m, ir=self._effective(m.ir, dims, filters, filterable)) for m in measures]
         groups: dict[tuple, list[Agg]] = {}
@@ -301,7 +319,7 @@ class QueryBuilder:
                 plan.notes.append("Power BI also lists rows that have no data of their own when a value that removes "
                                   "filters is not blank there (for example every member of a dimension); this query "
                                   "lists the rows that have data.")
-            single = self._window_info(info, dims)
+            single = None if plan.ranked else self._window_info(info, dims)
             if single is not None:
                 return self._single(single["table"], single, dims, measures, sorts, plan)
         elif len(groups) == 1:
@@ -356,6 +374,37 @@ class QueryBuilder:
                                                           *(inf["needed"] for inf in info.values())),
                 "windows": windows}
 
+    def _rows_fn(self, dims, dim_expr, filters, plan: QueryPlan, rnd_box: list):
+        """Renderer hook for OverRows: the window partitioned by the visual's other columns (`dim_expr(d)`
+        places a column in this query)."""
+        def fn(n: OverRows):
+            target = next((d for d in dims if (d.table, d.column) == (n.col.table, n.col.column)), None)
+            reason = None
+            if target is None:
+                reason = (f"a rank / running total over {n.col.table}[{n.col.column}] on a visual that is not grouped "
+                          f"by it: check by hand")
+            elif target.sort_by:
+                reason = (f"{n.col.table}[{n.col.column}] is sorted by {target.sort_by}: Power BI also groups by it and "
+                          f"ALL / ALLSELECTED({n.col.column}) keeps that filter, so every rank is 1; check by hand")
+            elif any(a.pred is not None and any((c.table, c.column) in {(d.table, d.column) for d in dims}
+                                                 for c in cols_in(a.pred))
+                     for x in (n.order, n.summed) if x is not None for a in aggs_in(x)):
+                # CALCULATE([M], T[c] <> 1) inside RANKX replaces the row's own filter: not a per-row value
+                reason = (f"a rank / running total of a measure with a CALCULATE filter on the visual's columns: "
+                          f"the window over the rows does not follow that, check by hand")
+            elif not n.selected and ((n.col.table, n.col.column) in self._filterable or any(
+                    (c.table, c.column) == (n.col.table, n.col.column) for f in filters for c in cols_in(f.ir))):
+                reason = (f"ALL({n.col.table}[{n.col.column}]) also ranks the values a filter or slicer on it removes; "
+                          f"the rows only have the selected ones: check by hand")
+            if reason:
+                if reason not in plan.reviews:
+                    plan.reviews.append(reason)
+                e = exp.Null()
+                e.add_comments([" REVIEW: rank / running total that the rows cannot reproduce "])
+                return e
+            return rows_window(n, rnd_box[0], [dim_expr(d) for d in dims if d is not target])
+        return fn
+
     def _window(self, a: Agg, keys: list, al: _Aliases) -> exp.Expression:
         """SUM(SUM(x)) OVER (PARTITION BY kept columns): the total of the groups that share the kept columns."""
         inner = self._renderer(al).agg(a)
@@ -367,9 +416,13 @@ class QueryBuilder:
         al = _Aliases()
         al(t)
         windows = inf.get("windows") or {}
+        has_rows = any(isinstance(x, OverRows) for m in measures for x in walk(m.ir))
+        box = []
         rnd = Renderer(self.dialect, col_fn=lambda c: column(c.column, al(c.table)),
                        agg_fn=lambda a: self._window(a, windows[repr(a)], al) if repr(a) in windows else None,
-                       scalar_fn=lambda s: self._scalar(s, al))
+                       scalar_fn=lambda s: self._scalar(s, al),
+                       rows_fn=self._rows_fn(dims, lambda d: column(d.column, al(d.table)), inf["filters"], plan, box))
+        box.append(rnd)
         cols = []
         group = []
         for d in dims:
@@ -393,7 +446,7 @@ class QueryBuilder:
                                                              al(d.table)),
                             lambda m: column(m.out))
         if dims and measures and all(can_be_null(m.ir) for m in measures):
-            if len(measures) == 1 and not windows:      # HAVING cannot hold a window function
+            if len(measures) == 1 and not windows and not has_rows:      # HAVING cannot hold a window function
                 sel = sel.having(not_null(rnd.r(measures[0].ir)))
             else:
                 inner = sel
@@ -450,7 +503,7 @@ class QueryBuilder:
         base = max(ctes, key=lambda c: (len(c[2]["keys"]), c[2]["ignore"] is None, not self.graph.is_dimension(c[1]),
                                         -ctes.index(c)))
         full = [c for c in ctes if dims and len(c[2]["keys"]) == len(dims)]
-        if plan.over and len(full) > 1:
+        if (plan.over or plan.ranked) and len(full) > 1:
             # a rolling / to-date value can have a value on rows no other aggregate has (a month with no sales):
             # take the rows from every CTE grouped by all the visual's columns
             out_cols = [d.out for d in dims] + [d.sort_out for d in dims if d.sort_by]
@@ -498,10 +551,13 @@ class QueryBuilder:
                 return e
             return column(col, name)
 
+        box, src_of = [], {}
         rnd = Renderer(self.dialect, col_fn=lambda c: column(c.column, al(c.table)),
                        agg_fn=lambda a: column(agg_cols[repr(a)][1], agg_cols[repr(a)][0]) if repr(a) in agg_cols else None,
-                       scalar_fn=lambda s: self._scalar(s, al), over_fn=over_fn)
-        cols, src_of = [], {}
+                       scalar_fn=lambda s: self._scalar(s, al), over_fn=over_fn,
+                       rows_fn=self._rows_fn(dims, lambda d: column(d.out, src_of.get(id(d), base[0])), filters, plan, box))
+        box.append(rnd)
+        cols = []
         for d in dims:
             src = base[0] if d in base[2]["keys"] else next((c[0] for c in ctes if d in c[2]["keys"]),
                                                             member_of.get(d.table))
@@ -535,12 +591,20 @@ class QueryBuilder:
                 sel = sel.join(exp.to_table(name), on=on, join_type="left")
             else:
                 sel = sel.join(exp.to_table(name), join_type="cross")
-        if dims and all(can_be_null(m.ir) for m in measures):
-            sel = sel.where(_or([not_null(e.copy()) for _, e in meas]))
         order = self._order(sorts,
                             lambda d, sort_key=False: column(d.sort_out if sort_key and d.sort_out else d.out,
                                                              src_of.get(id(d), base[0])),
                             lambda m: column(m.out))
+        if dims and all(can_be_null(m.ir) for m in measures):
+            if any(isinstance(x, OverRows) for m in measures for x in walk(m.ir)):
+                # a window cannot sit in WHERE: rank over every row, then drop the blank ones outside
+                inner = sel
+                sel = exp.select(*[column(c.alias_or_name, "q") for c in inner.selects]).from_(inner.subquery("q"))
+                sel = sel.where(_or([not_null(column(m.out, "q")) for m in measures]))
+                order = self._order(sorts, lambda d, sort_key=False: column(
+                    d.sort_out if sort_key and d.sort_out else d.out, "q"), lambda m: column(m.out, "q"))
+            else:
+                sel = sel.where(_or([not_null(e.copy()) for _, e in meas]))
         if order:
             sel = sel.order_by(*order)
         for name, _, _, cte_sel in ctes:

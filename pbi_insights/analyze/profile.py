@@ -126,16 +126,21 @@ def test_run(frames: dict, report: dict, model: dict, view_prefix: str = "vw_", 
         if missing:
             results[p["id"]] = {"status": "Not run", "rows": None, "detail": f"table(s) not loaded: {', '.join(missing)}"}
             continue
-        deadline = time.time() + QUERY_SECONDS
+        start = time.time()
+        deadline = start + QUERY_SECONDS
         con.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10_000)
         try:
             cur = con.execute(p["sql"])
             cols = [d[0] for d in cur.description or []]
             rows = cur.fetchall()
             preview = "; ".join(", ".join(f"{c}={_fmt(v)}" for c, v in zip(cols, r)) for r in rows[:3])
-            results[p["id"]] = {"status": "Runs", "rows": len(rows), "columns": cols, "detail": preview}
+            results[p["id"]] = {"status": "Runs", "rows": len(rows), "columns": cols, "detail": preview,
+                                "seconds": round(time.time() - start, 2)}
         except Exception as ex:  # noqa: BLE001
-            results[p["id"]] = {"status": "Error", "rows": None, "detail": str(ex)[:300]}
+            timed_out = time.time() > deadline
+            results[p["id"]] = {"status": "Error", "rows": None, "seconds": round(time.time() - start, 2),
+                                "detail": (f"stopped after {QUERY_SECONDS} s (time limit for the test run): "
+                                           if timed_out else "") + str(ex)[:300]}
         finally:
             con.set_progress_handler(None, 0)
     con.close()

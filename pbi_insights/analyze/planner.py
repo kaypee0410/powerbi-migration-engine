@@ -328,6 +328,8 @@ class Planner:
             approach, complexity = "Filter control", "Low"
         elif base["reviews"] or any(t.reviews for t in mtr):
             approach, complexity = "Needs review", "High"
+        elif plan.ranked:
+            approach, complexity = "Custom SQL dataset (ranking / running totals)", "Medium"
         elif plan.over:
             approach, complexity = "Custom SQL dataset (rolling / period-to-date values)", "High"
         elif plan.totals and len(plan.agg_tables) == 1:

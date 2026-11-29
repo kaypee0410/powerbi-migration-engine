@@ -164,12 +164,30 @@ class OverValues:
 
 
 @dataclass(frozen=True)
+class OverRows:
+    """A window over the visual's rows, when the rows are the values of `col`:
+      RANK / DENSE_RANK   RANKX(ALLSELECTED(T[c]), [M], , DESC, DENSE): rank of the row's [M] (`order`)
+      RUNNING_SUM         SUMX(TOPN(rank, ADDCOLUMNS(ALLSELECTED(T[c]), "X", [M]), [X]), [X]): the running total
+                          of `summed` over the rows ordered by `order` (ties included)
+      SUM                 SUMX(ADDCOLUMNS(ALLSELECTED(T[c]), "X", [M]), [X]): the total of `summed` over the rows
+    Partitioned by the visual's other columns. `selected` = ALLSELECTED (the visual's rows); ALL also counts
+    values a filter on T[c] removes, so a filter on it needs a review."""
+    kind: str
+    col: Col
+    order: object = None
+    desc: bool = True
+    summed: object = None
+    selected: bool = True
+    note: str = ""
+
+
+@dataclass(frozen=True)
 class Review:
     reason: str
 
 
 IR_TYPES = (Col, Lit, Null, Star, Agg, Bin, Un, Case, Fn, SafeDiv, BlankArith, IsNull, InList, Scalar, OverValues,
-            Review)
+            OverRows, Review)
 BOOL_OPS = {"=", "<>", "<", ">", "<=", ">=", "AND", "OR"}
 
 

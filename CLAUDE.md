@@ -36,6 +36,11 @@ as the project grows (decisions, conventions, gotchas).
   `AVERAGEX(FILTER(ALL(T[c]), T[c] >= MAX(T[c]) - 2 ...), CALCULATE(...))`) become `ir.OverValues`. In each insight
   the measure is grouped by the column in a `v<j>` CTE, and an `o<j>` CTE range-joins it to the cell's own
   `MAX(col)`. A VAR holding a table keeps its DAX (`TableVar`) and is expanded where a table is expected.
+- RANKX(ALL|ALLSELECTED(T[c]), [M], , DESC) and the Pareto `SUMX(TOPN(rank, ADDCOLUMNS(...)), ...)` become
+  `ir.OverRows`: windows over the visual's rows (the visual must group by T[c]), partitioned by its other columns.
+  A dense rank with a TOPN tie-break keeps its SQL but is flagged (exact only without ties).
+- CTE joins use null-safe equality (`IS NOT DISTINCT FROM`, or `a = b OR both NULL` on T-SQL / Redshift / Oracle).
+  Never put an OR in a join condition on other dialects: it forces nested loops.
 - Workbook text is data: write cells through `_set`/`_sheet` (strips illegal characters, blocks formulas).
 - Python 3.10+, type hints, no new heavy dependencies without a reason.
 

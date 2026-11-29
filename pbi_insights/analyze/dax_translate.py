@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from .dax_parser import DaxSyntaxError, functions_used, parse_dax
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Ignore, InList, IsNull, Lit, Null, OverValues, Review,
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Ignore, InList, IsNull, Lit, Null, OverRows, OverValues, Review,
                  SafeDiv, Scalar, Star, Un, aggs_in, and_, cols_in, conjuncts, has_agg, is_boolean, map_aggs, override,
                  reviews_in, walk)
 
@@ -520,6 +520,8 @@ class Translator:
             return Agg("SUM", Case(((IsNull(Col(*col)), Lit(1)),), Lit(0)), col[0], False, ctx.pred)
         if name == "COUNTROWS":
             return self.countrows(a[0] if a else ("empty",), ctx)
+        if name == "RANKX":
+            return self.rankx(a, ctx)
         if name in ITER:
             return self.iterator(name, a, ctx)
         if name == "CALCULATE":
@@ -682,6 +684,9 @@ class Translator:
         tbl, expr = self.table_node(a[0], ctx), a[1]
         if isinstance(tbl, Review):
             return tbl
+        rows = self.over_rows_iter(name, tbl, expr, ctx)
+        if rows is not None:
+            return rows
         over = self.over_values(name, tbl, expr, ctx)
         if over is not None:
             return over
@@ -758,7 +763,7 @@ class Translator:
         if independent:
             table, cond = independent
             inner = self.tr(expr, replace(tctx, pred=and_(and_(cond, new), kept), table_preds=tuple(tables)))
-            if _selected_inside(inner) or any(isinstance(x, OverValues) for x in walk(inner)):
+            if _selected_inside(inner) or any(isinstance(x, (OverValues, OverRows)) for x in walk(inner)):
                 return self.review("ALLSELECTED or a rolling / to-date iterator inside FILTER(ALL(...)): "
                                    "check by hand")
             agg_tables = {x.table for x in aggs_in(inner)}
@@ -902,7 +907,8 @@ class Translator:
                                f"data (+ 0, COALESCE, DIVIDE with an alternate result ...): check by hand")
         aggs = aggs_in(inner, into_scalar=True)
         tables = {x.table for x in aggs}
-        if not aggs or len(tables) != 1 or any(isinstance(x, (Scalar, OverValues)) for x in walk(inner)) \
+        if not aggs or len(tables) != 1 or any(isinstance(x, (Scalar, OverValues, OverRows))
+                                               for x in walk(inner)) \
                 or any(x.ignore is not None for x in aggs):
             return self.review(f"{name} over the values of {col[0]}[{col[1]}] of a measure that mixes tables or "
                                f"totals: check by hand")
@@ -915,6 +921,162 @@ class Translator:
                 f"as {name} skips blanks; a blank {col[1]} (which DAX compares as 0) is skipped too.")
         self.note(note)
         return OverValues(ITER[name], inner, Col(*col), cond, drop, table, note, unsure, safe)
+
+    # ---- windows over the visual's rows: RANKX and the Pareto patterns ------------------------------------
+    def values_of(self, n):
+        """ALL(T[c]) / ALLSELECTED(T[c]) -> ((T, c), selected), else None."""
+        if isinstance(n, tuple) and n[0] == "func" and n[1] in ("ALL", "ALLSELECTED") and len(n[2]) == 1 \
+                and n[2][0][0] in ("col", "ref"):
+            col = self.column_arg(n[2][0], _Ctx(host=""))
+            if col:
+                return col, n[1] == "ALLSELECTED"
+        return None
+
+    @staticmethod
+    def _desc(n, default: bool = True) -> bool | None:
+        """DESC / ASC / 0 / 1 (or nothing) -> True for descending; None when it is something else."""
+        if n is None or n[0] == "empty":
+            return default
+        if n[0] == "name" and n[1].upper() in ("DESC", "ASC"):
+            return n[1].upper() == "DESC"
+        if n[0] == "num" and n[1] in (0, 1):
+            return n[1] == 0
+        if n[0] == "bool":
+            return not n[1]
+        return None
+
+    def window_value(self, what: str, value, ctx: _Ctx):
+        """Checks for a measure used inside a window over the rows (None when fine, else a Review)."""
+        if ctx.pred is not None or ctx.table_preds:
+            # the window partitions by the visual's columns: filters around it would change which rows it sees
+            return self.review(f"{what} inside CALCULATE filters: the window over the visual's rows does not follow "
+                               f"them, check by hand")
+        if any(isinstance(x, OverRows) for x in walk(value)):
+            return self.review(f"{what} of a measure that is itself a rank or running total: check by hand")
+        if not _blank_when_empty(value):
+            # DAX iterates every value of the column (with no data too); the rows only have the ones with data
+            return self.review(f"{what} of a measure that is not blank where there is no data (+ 0, COALESCE, "
+                               f"DIVIDE with an alternate result ...): check by hand")
+        return None
+
+    def rankx(self, a, ctx: _Ctx):
+        """RANKX(ALL|ALLSELECTED(T[c]), [M], , DESC|ASC, SKIP|DENSE) on a visual grouped by T[c]: a RANK /
+        DENSE_RANK window over the visual's rows ordered by [M]."""
+        if ctx.mode == "row" or ctx.row_tables or ctx.calc_col:
+            return self.review("RANKX inside an iteration or a calculated column: check by hand")
+        if len(a) < 2:
+            return self.review("RANKX needs a table and an expression")
+        tbl = self.table_node(a[0], ctx)
+        if isinstance(tbl, Review):
+            return tbl
+        vals = self.values_of(tbl)
+        if not vals:
+            return self.review("RANKX over a table other than ALL / ALLSELECTED of one column: check by hand")
+        (t, c), selected = vals
+        expr = a[1]
+        if not (expr[0] in ("ref", "col") and self.idx.measure_in(expr) or expr[0] == "func" and expr[1] == "CALCULATE"):
+            return self.review("RANKX of an expression without a measure or CALCULATE (no context transition): "
+                               "check by hand")
+        if len(a) > 2 and a[2][0] != "empty":
+            return self.review("RANKX with a value argument: check by hand")
+        desc = self._desc(a[3] if len(a) > 3 else None)
+        ties = a[4] if len(a) > 4 else None
+        if desc is None or ties is not None and not (ties[0] == "name" and ties[1].upper() in ("DENSE", "SKIP")):
+            return self.review("RANKX with an order or ties argument that is not a constant: check by hand")
+        dense = ties is not None and ties[1].upper() == "DENSE"
+        if not desc:
+            # values with no data are BLANK (ranked as 0): ascending, they come first and push every rank down
+            return self.review("RANKX ascending: Power BI ranks the values with no data (as 0) first, which the "
+                               "rows cannot show; check by hand")
+        value = self.tr(expr, ctx)
+        if reviews_in(value):
+            return value
+        bad = self.window_value("RANKX", value, ctx)
+        if bad is not None:
+            return bad
+        self.pattern("Ranking / running total (window over the rows)")
+        self.note(f"RANKX over {'ALLSELECTED' if selected else 'ALL'}({t}[{c}]) becomes {'DENSE_RANK' if dense else 'RANK'}"
+                  f"() OVER (PARTITION BY the visual's other columns ORDER BY the measure "
+                  f"{'DESC' if desc else 'ASC'}) in each insight, which must be grouped by {t}[{c}]. Power BI also "
+                  f"ranks {c} values that have no data (blank, ranked as 0): with negative values they rank above them.")
+        return OverRows("DENSE_RANK" if dense else "RANK", Col(t, c), value, desc, selected=selected)
+
+    def added_table(self, n, ctx: _Ctx):
+        """ADDCOLUMNS(ALL|ALLSELECTED(T[c]), "X", expr, ...) -> ((T, c), selected, {x lower: (X, expr)})."""
+        if not (n[0] == "func" and n[1] == "ADDCOLUMNS" and n[2]):
+            return None
+        vals = self.values_of(self.table_node(n[2][0], ctx))
+        pairs = n[2][1:]
+        if not vals or len(pairs) % 2 or any(p[0] != "str" for p in pairs[::2]):
+            return None
+        return vals[0], vals[1], {pairs[i][1].lower(): (pairs[i][1], pairs[i + 1]) for i in range(0, len(pairs), 2)}
+
+    def added_value(self, ref, added: dict, ctx: _Ctx):
+        """[X] in a row of the ADDCOLUMNS table: the IR of its expression (a measure per value), or a Review."""
+        if ref[0] != "ref" or ref[1].lower() not in added:
+            return self.review("SUMX / TOPN over ADDCOLUMNS with an expression other than an added column: "
+                               "check by hand")
+        name, e = added[ref[1].lower()]
+        if not (e[0] in ("ref", "col") and self.idx.measure_in(e)):
+            return self.review(f"added column [{name}] is not a measure: check by hand")
+        ir = self.tr(e, ctx)
+        same = self.idx.measure(name)
+        if same and self.tr(("ref", same), ctx) != ir:
+            # [X] could mean the added column or the measure of that name: which one Power BI picks decides it
+            return self.review(f"added column [{name}] has the same name as the measure [{same}], which is a "
+                               f"different calculation: rename the column (for example @{name}) or check by hand")
+        return ir
+
+    def over_rows_iter(self, name: str, tbl, expr, ctx: _Ctx):
+        """SUMX(ADDCOLUMNS(ALLSELECTED(T[c]), "X", [M]), [X])                 -> SUM over the rows
+        SUMX(TOPN(rank, ADDCOLUMNS(...), [X], DESC, T[c], ASC), [X])          -> running SUM over the rows
+        where `rank` is RANKX over the same values by the same measure (the Pareto pattern). None otherwise."""
+        if name != "SUMX" or tbl[0] != "func" or tbl[1] not in ("ADDCOLUMNS", "TOPN"):
+            return None
+        topn = None
+        if tbl[1] == "TOPN":
+            if len(tbl[2]) < 3:
+                return None
+            topn, tbl = tbl[2], self.table_node(tbl[2][1], ctx)
+            if isinstance(tbl, Review):
+                return tbl
+        added = self.added_table(tbl, ctx)
+        if added is None:
+            return None
+        if ctx.mode == "row" or ctx.row_tables or ctx.calc_col:
+            return self.review(f"{name} over ADDCOLUMNS inside an iteration: check by hand")
+        (t, c), selected, cols = added
+        summed = self.added_value(expr, cols, ctx)
+        if isinstance(summed, Review) or reviews_in(summed):
+            return summed
+        bad = self.window_value(f"{name} over ADDCOLUMNS", summed, ctx)
+        if bad is not None:
+            return bad
+        self.pattern("Ranking / running total (window over the rows)")
+        if topn is None:
+            self.note(f"SUMX over the {c} values becomes SUM(...) OVER (PARTITION BY the visual's other columns) in "
+                      f"each insight, which must be grouped by {t}[{c}].")
+            return OverRows("SUM", Col(t, c), None, True, summed, selected)
+        k = self.tr(topn[0], ctx)
+        order = self.added_value(topn[2], cols, ctx)
+        desc = self._desc(topn[3] if len(topn) > 3 else None)
+        if isinstance(order, Review):
+            return order
+        if not (isinstance(k, OverRows) and k.kind in ("RANK", "DENSE_RANK") and k.col == Col(t, c)
+                and k.order == order and k.desc == desc and k.selected == selected):
+            return self.review("SUMX(TOPN(n, ...)) where n is not the RANKX of the same values by the same measure: "
+                               "check by hand")
+        self.note(f"SUMX(TOPN(rank, ...)) becomes a running SUM(...) OVER (... ORDER BY the measure RANGE BETWEEN "
+                  f"UNBOUNDED PRECEDING AND CURRENT ROW): all {c} values ranked at or above the row.")
+        if k.kind == "DENSE_RANK" or len(topn) > 4:
+            # TOPN keeps exactly k rows when a tie-break column makes the order unique (and a dense rank is smaller
+            # than the row position below any tie): equal to the RANGE sum only when no two values tie. Keep the
+            # SQL, but flag it.
+            self.review(f"SUMX(TOPN({'dense rank' if k.kind == 'DENSE_RANK' else 'rank'}, ..., {c} tie-break)): the "
+                        f"SQL is exact when no two {c} values have the same measure value; with ties, Power BI keeps "
+                        f"only as many rows as the rank (the rows below a tie differ). Check the data for ties, or "
+                        f"use ROW_NUMBER() and a self-join on it")
+        return OverRows("RUNNING_SUM", Col(t, c), order, desc, summed, selected)
 
     def date_part(self, table: str, column: str, date_col: str) -> str | None:
         """'year' / 'quarter' / 'month' when T[column] is YEAR / QUARTER / MONTH of T[date_col] (a calculated
@@ -987,8 +1149,9 @@ class Translator:
         outer, outer_tables = stripped
         inner = self.tr(expr, replace(ctx, pred=and_(override(outer, new, keep=[c for c, _ in outer_tables]), kept),
                                       table_preds=tuple(outer_tables) + tuple(table_conjuncts)))
-        if any(isinstance(x, OverValues) for x in walk(inner)):
-            return self.review("a rolling / to-date iterator inside ALL / REMOVEFILTERS: check by hand")
+        if any(isinstance(x, (OverValues, OverRows)) for x in walk(inner)):
+            return self.review("a rolling / to-date iterator, rank or running total inside ALL / REMOVEFILTERS: "
+                               "check by hand")
         aggs = aggs_in(inner)
         if not aggs:
             return inner
@@ -1070,6 +1233,8 @@ def _blank_when_empty(ir) -> bool:
     and DIVIDE(..., ..., 0) are not.) COUNT is BLANK in DAX too; the SQL makes it NULL (see _over_ctes)."""
     if isinstance(ir, Agg) or isinstance(ir, Null):
         return True
+    if isinstance(ir, OverValues):          # combines only the values with data: none -> blank
+        return ir.func != "COUNT"
     if isinstance(ir, SafeDiv):
         return _blank_when_empty(ir.num) and (ir.alt is None or _blank_when_empty(ir.alt))
     if isinstance(ir, BlankArith):
@@ -1262,6 +1427,8 @@ def classify_measure(tr: Translation, ast_is_alias: bool, graph=None) -> tuple[s
         return "Needs review", "High"
     if isinstance(ir, Lit):
         return "Constant", "Low"
+    if any(isinstance(x, OverRows) for x in walk(ir)):
+        return "Ranking / running total (window over the rows)", "Medium"
     if any(isinstance(x, OverValues) for x in walk(ir)):
         return "Rolling / period-to-date (iterator over a column's values)", "Medium"
     if any(a.ignore is not None for a in aggs_in(ir)):

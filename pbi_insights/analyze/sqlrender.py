@@ -5,8 +5,8 @@ import re
 
 from sqlglot import exp
 
-from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, OverValues, Review, SafeDiv, Scalar,
-                 Star, Un)
+from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, InList, IsNull, Lit, Null, OverRows, OverValues, Review,
+                 SafeDiv, Scalar, Star, Un)
 
 RESERVED = {
     "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CAST", "CHECK", "COLUMN",
@@ -90,8 +90,10 @@ class Renderer:
     """IR -> sqlglot. `col_fn(Col)` places columns; `agg_fn(Agg)` may redirect an aggregate to a
     pre-computed column (multi-grain queries); `scalar_fn(Scalar)` builds filter-independent subqueries."""
 
-    def __init__(self, dialect: str, col_fn, agg_fn=None, scalar_fn=None, generic: bool = False, over_fn=None):
+    def __init__(self, dialect: str, col_fn, agg_fn=None, scalar_fn=None, generic: bool = False, over_fn=None,
+                 rows_fn=None):
         self.over_fn = over_fn          # OverValues -> a column of its own CTE (insight SQL)
+        self.rows_fn = rows_fn          # OverRows -> a window partitioned by the visual's other columns
         self.dialect = dialect
         self.col_fn = col_fn
         self.agg_fn = agg_fn
@@ -149,6 +151,14 @@ class Renderer:
                 return self.scalar_fn(n)
             e = exp.Null()
             e.add_comments([" REVIEW: value that ignores filters "])
+            return e
+        if isinstance(n, OverRows):
+            res = self.rows_fn(n) if self.rows_fn else None
+            if res is not None:
+                return res
+            e = rows_window(n, self, [])
+            e.add_comments([f" PARTITION BY the visual's columns except {n.col.table}[{n.col.column}]; one row per "
+                            f"{n.col.column} "])
             return e
         if isinstance(n, OverValues):
             res = self.over_fn(n) if self.over_fn else None
@@ -266,6 +276,31 @@ class Renderer:
 
 
 _STRFTIME_PART = {"YEAR": "%Y", "MONTH": "%m", "DAY": "%d", "HOUR": "%H", "MINUTE": "%M", "SECOND": "%S"}
+
+
+def rows_window(n: OverRows, rnd: "Renderer", partition: list) -> exp.Expression:
+    """The window of an OverRows: RANK() / DENSE_RANK() / SUM(x) OVER (PARTITION BY ... ORDER BY [M] ...).
+    DAX compares BLANK as 0, so the order is COALESCE([M], 0)."""
+    order = None
+    if n.order is not None:
+        # the key is never NULL (COALESCE): use the dialect's own NULL placement so nothing extra is printed
+        try:
+            import sqlglot
+            small = sqlglot.Dialect.get_or_raise(rnd.dialect).NULL_ORDERING == "nulls_are_small"
+        except Exception:  # noqa: BLE001
+            small = True
+        key = exp.Coalesce(this=rnd.r(n.order), expressions=[literal(0)])
+        order = exp.Order(expressions=[exp.Ordered(this=key, desc=n.desc, nulls_first=small != n.desc)])
+    if n.kind in ("RANK", "DENSE_RANK"):
+        return exp.Window(this=exp.Rank() if n.kind == "RANK" else exp.DenseRank(), partition_by=partition,
+                          order=order)
+    total = exp.Sum(this=rnd.r(n.summed))
+    if n.kind == "RUNNING_SUM":
+        # RANGE: rows tied with the current one are included, as "rank <= current rank" includes them
+        return exp.Window(this=total, partition_by=partition, order=order,
+                          spec=exp.WindowSpec(kind="RANGE", start="UNBOUNDED", start_side="PRECEDING",
+                                              end="CURRENT ROW"))
+    return exp.Window(this=total, partition_by=partition)
 
 
 def _sqlite_date_fn(name: str, a: list) -> exp.Expression | None:
