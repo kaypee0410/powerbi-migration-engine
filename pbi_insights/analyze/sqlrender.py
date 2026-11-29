@@ -156,6 +156,11 @@ class Renderer:
             res = self.rows_fn(n) if self.rows_fn else None
             if res is not None:
                 return res
+            if n.tie is not None:
+                e = exp.Null()
+                e.add_comments([f" running total of the first RANK rows by the measure then {n.col.column} (ROW_NUMBER "
+                                f"and a self-join on the rank): see the insight SQL "])
+                return e
             e = rows_window(n, self, [])
             e.add_comments([f" PARTITION BY the visual's columns except {n.col.table}[{n.col.column}]; one row per "
                             f"{n.col.column} "])

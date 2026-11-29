@@ -46,7 +46,9 @@ as the project grows (decisions, conventions, gotchas).
   (`extra` = the grouping columns after the first).
 - RANKX(ALL|ALLSELECTED(T[c]), [M], , DESC) and the Pareto `SUMX(TOPN(rank, ADDCOLUMNS(...)), ...)` become
   `ir.OverRows`: windows over the visual's rows (the visual must group by T[c]), partitioned by its other columns.
-  A dense rank with a TOPN tie-break keeps its SQL but is flagged (exact only without ties).
+  `SUMX(TOPN(rank, ..., T[c] tie-break), ...)` is exact with ties: `_exact_layers` numbers the rows (ROW_NUMBER),
+  keeps a running total and self-joins on row number = rank. `_lift` keeps conditions in the final expression,
+  because T-SQL cannot select a comparison.
 - CTE joins use null-safe equality (`IS NOT DISTINCT FROM`, or `a = b OR both NULL` on T-SQL / Redshift / Oracle).
   Never put an OR in a join condition on other dialects: it forces nested loops.
 - Workbook text is data: write cells through `_set`/`_sheet` (strips illegal characters, blocks formulas).

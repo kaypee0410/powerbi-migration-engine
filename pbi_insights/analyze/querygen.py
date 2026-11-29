@@ -12,14 +12,14 @@ Grain rule (this is what keeps the SQL faithful to Power BI):
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 
 import sqlglot
 from sqlglot import exp
 
 from .graph import RelGraph
 from .ir import (Agg, BlankArith, Bin, Case, Col, Fn, Lit, Null, OverRows, OverValues, Review, SafeDiv, Scalar, Un,
-                 aggs_in, cols_in, map_aggs, reviews_in, walk)
+                 aggs_in, cols_in, is_boolean, map_aggs, reviews_in, walk)
 from .sqlrender import REAGG, Renderer, column, ident, literal, not_null, rows_window, snake, table_ref
 
 DEFAULT_VIEW_PREFIX = "vw_"
@@ -323,7 +323,7 @@ class QueryBuilder:
             single = None if plan.ranked else self._window_info(info, dims)
             if single is not None:
                 return self._single(single["table"], single, dims, measures, sorts, plan)
-        elif len(groups) == 1:
+        elif len(groups) == 1 and not _exact_running(measures):
             key = next(iter(groups))
             if len(info[key]["keys"]) == len(dims):
                 return self._single(key[0], info[key], dims, measures, sorts, plan)
@@ -573,8 +573,22 @@ class QueryBuilder:
             cols.append(column(d.out, src))
             if d.sort_by:
                 cols.append(column(d.sort_out, src))
-        meas = [(m, rnd.r(m.ir)) for m in measures]
-        cols += [exp.alias_(e, m.out) for m, e in meas]
+        exact = {}
+        for n in _exact_running(measures):
+            if not isinstance(self._rows_fn(dims, lambda d: column(d.out, src_of.get(id(d), base[0])), filters, plan,
+                                            box)(n), exp.Null):
+                exact.setdefault(repr(n), (len(exact) + 1, n))
+        if exact:
+            hidden, outer = [], []
+            for m in measures:
+                outer.append(_lift(m.ir, {k: j for k, (j, _) in exact.items()}, hidden))
+            cols += [exp.alias_(rnd.r(ir), name) for name, ir in hidden]
+            for j, n in exact.values():
+                cols += [exp.alias_(rnd.r(n.order), f"_ord{j}"), exp.alias_(rnd.r(n.summed), f"_sum{j}")]
+            meas = []
+        else:
+            meas = [(m, rnd.r(m.ir)) for m in measures]
+            cols += [exp.alias_(e, m.out) for m, e in meas]
         sel = exp.select(*cols).from_(exp.to_table(base[0]))
         for name, t, inf, _ in ctes:
             if name == base[0]:
@@ -603,7 +617,10 @@ class QueryBuilder:
                             lambda d, sort_key=False: column(d.sort_out if sort_key and d.sort_out else d.out,
                                                              src_of.get(id(d), base[0])),
                             lambda m: column(m.out))
-        if dims and all(can_be_null(m.ir) for m in measures):
+        ranked_ctes = []
+        if exact:
+            sel, ranked_ctes, order = self._exact_layers(sel, exact, hidden, outer, dims, measures, sorts)
+        elif dims and all(can_be_null(m.ir) for m in measures):
             if any(isinstance(x, OverRows) for m in measures for x in walk(m.ir)):
                 # a window cannot sit in WHERE: rank over every row, then drop the blank ones outside
                 inner = sel
@@ -624,6 +641,8 @@ class QueryBuilder:
             sel = sel.with_("r0_rows", as_=rows_sel)
         for name, _, m_sel in members:
             sel = sel.with_(name, as_=m_sel)
+        for name, r_sel in ranked_ctes:
+            sel = sel.with_(name, as_=r_sel)
         plan.form = "multi-grain"
         tables = list(dict.fromkeys(inf["table"] for inf in info.values()))
         if len(tables) > 1:
@@ -633,6 +652,50 @@ class QueryBuilder:
             plan.notes.append("Values that remove filters (ALL / REMOVEFILTERS) are computed in their own CTE.")
         plan.sql = sel.sql(dialect=self.dialect, pretty=True)
         return plan
+
+    def _exact_layers(self, rows_sel, exact, hidden, outer, dims, measures, sorts):
+        """SUMX(TOPN(k, ..., [X], DESC, T[c], ASC), [X]) exactly: TOPN keeps the first k rows by (measure, T[c]).
+          rk0: the visual's rows, with the parts of each measure that do not need it (_p<i>), and per running total
+               the measure it orders by (_ord<j>) and the value it adds up (_sum<j>);
+          rk1: in that order, ROW_NUMBER (_rn), the running total (_cs, ROWS frame) and the row's rank (_k);
+          final: each row joined to the row of its partition whose number is its rank: the total there."""
+        dim_names = [x for d in dims for x in ([d.out, d.sort_out] if d.sort_by else [d.out])]
+        names = dim_names + [n for n, _ in hidden]
+        names += [x for j, _ in exact.values() for x in (f"_ord{j}", f"_sum{j}")]
+        win_cols = [column(x, "rk0") for x in names]
+        for j, n in exact.values():
+            part = [column(d.out, "rk0") for d in dims if (d.table, d.column) != (n.col.table, n.col.column)]
+            tie = next(d for d in dims if (d.table, d.column) == (n.col.table, n.col.column))
+            key = exp.Coalesce(this=column(f"_ord{j}", "rk0"), expressions=[literal(0)])
+            by_value = [self.ordered(key.copy(), n.desc)]
+            by_row = by_value + [self.ordered(column(tie.out, "rk0"), n.tie_desc)]
+            win_cols += [
+                exp.alias_(exp.Window(this=exp.RowNumber(), partition_by=[p.copy() for p in part],
+                                      order=exp.Order(expressions=[o.copy() for o in by_row])), f"_rn{j}"),
+                exp.alias_(exp.Window(this=exp.Sum(this=column(f"_sum{j}", "rk0")), partition_by=[p.copy() for p in part],
+                                      order=exp.Order(expressions=[o.copy() for o in by_row]),
+                                      spec=exp.WindowSpec(kind="ROWS", start="UNBOUNDED", start_side="PRECEDING",
+                                                          end="CURRENT ROW")), f"_cs{j}"),
+                exp.alias_(exp.Window(this=exp.DenseRank() if n.k_dense else exp.Rank(),
+                                      partition_by=[p.copy() for p in part],
+                                      order=exp.Order(expressions=[o.copy() for o in by_value])), f"_k{j}")]
+        rk1 = exp.select(*win_cols).from_(exp.to_table("rk0"))
+        out_rnd = Renderer(self.dialect, col_fn=lambda c: column(c.column, "a") if c.table == "__lift"
+                           else column(f"_cs{c.column}", f"b{c.column}"))
+        cols = [column(x, "a") for x in dim_names]
+        exprs = [(m, out_rnd.r(ir)) for m, ir in zip(measures, outer)]
+        cols += [exp.alias_(e, m.out) for m, e in exprs]
+        sel = exp.select(*cols).from_(exp.alias_(exp.to_table("rk1"), "a", table=True))
+        for j, n in exact.values():
+            part = [d for d in dims if (d.table, d.column) != (n.col.table, n.col.column)]
+            on = self._and([self._key_eq(column(d.out, "a"), column(d.out, f"b{j}")) for d in part]
+                           + [exp.EQ(this=column(f"_rn{j}", f"b{j}"), expression=column(f"_k{j}", "a"))])
+            sel = sel.join(exp.alias_(exp.to_table("rk1"), f"b{j}", table=True), on=on, join_type="left")
+        if dims and all(can_be_null(m.ir) for m in measures):
+            sel = sel.where(_or([not_null(e.copy()) for _, e in exprs]))
+        order = self._order(sorts, lambda d, sort_key=False: column(
+            d.sort_out if sort_key and d.sort_out else d.out, "a"), lambda m: column(m.out))
+        return sel, [("rk0", rows_sel), ("rk1", rk1)], order
 
     def _over_ctes(self, measures, dims, filters, ctes, agg_cols, al: _Aliases, plan: QueryPlan):
         """Two CTEs per rolling / to-date value (OverValues):
@@ -913,6 +976,41 @@ def can_be_null(n) -> bool:
     if isinstance(n, Scalar):
         return can_be_null(n.expr)
     return True
+
+
+def _exact_running(measures) -> list:
+    """Running totals of SUMX(TOPN(rank, ..., tie-break)) in these measures (they need the ranked layers)."""
+    out = []
+    for m in measures:
+        for x in walk(m.ir):
+            if isinstance(x, OverRows) and x.tie is not None and x not in out:
+                out.append(x)
+    return out
+
+
+def _lift(node, targets: dict, hidden: list):
+    """The measure with each exact running total replaced by Col("__rs", j) and every part that does not contain
+    one replaced by Col("__lift", name) (its expression goes to `hidden` as (name, ir), computed on the rows)."""
+    from .ir import IR_TYPES
+    if isinstance(node, OverRows) and repr(node) in targets:
+        return Col("__rs", str(targets[repr(node)]))
+    if not any(isinstance(x, OverRows) and repr(x) in targets for x in walk(node)) and not is_boolean(node):
+        if isinstance(node, (Lit, Null)):
+            return node
+        name = f"_p{len(hidden) + 1}"
+        hidden.append((name, node))
+        return Col("__lift", name)
+    changes = {}
+    for f in fields(node):
+        v = getattr(node, f.name)
+        if isinstance(v, IR_TYPES):
+            changes[f.name] = _lift(v, targets, hidden)
+        elif isinstance(v, tuple):
+            changes[f.name] = tuple(tuple(_lift(x, targets, hidden) if isinstance(x, IR_TYPES) else x for x in item)
+                                    if isinstance(item, tuple) else
+                                    (_lift(item, targets, hidden) if isinstance(item, IR_TYPES) else item)
+                                    for item in v)
+    return replace(node, **changes)
 
 
 def _row_level_cols(ir) -> list:

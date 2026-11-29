@@ -182,6 +182,11 @@ class OverRows:
     summed: object = None
     selected: bool = True
     note: str = ""
+    # RUNNING_SUM from SUMX(TOPN(k, ..., [X], DESC, T[c], ASC), [X]): k = RANK / DENSE_RANK of the row, and the
+    # tie-break makes TOPN keep exactly k rows: the running total at POSITION k of (order, tie) (a self-join)
+    tie: Col | None = None
+    tie_desc: bool = False
+    k_dense: bool = False
 
 
 @dataclass(frozen=True)

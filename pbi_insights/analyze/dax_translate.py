@@ -1102,16 +1102,31 @@ class Translator:
                 and k.order == order and k.desc == desc and k.selected == selected):
             return self.review("SUMX(TOPN(n, ...)) where n is not the RANKX of the same values by the same measure: "
                                "check by hand")
+        tie = None
+        if len(topn) > 4:
+            tie = self.column_arg(topn[4], ctx)
+            tie_desc = self._desc(topn[5] if len(topn) > 5 else None)
+            if tie != (t, c) or tie_desc is None or len(topn) > 6:
+                return self.review("SUMX(TOPN(...)) with a tie-break other than the ranked column: check by hand")
+            # the tie-break makes the order unique: TOPN keeps exactly k rows, the first k by (measure, column).
+            # In SQL: ROW_NUMBER and a running total in that order, and the total at position k (a self-join)
+            self.note(f"SUMX(TOPN(rank, ..., {c})) keeps exactly as many rows as the rank, ordered by the measure then "
+                      f"{c}: each insight's SQL numbers the rows in that order and takes the running total at the "
+                      f"row's rank (exact with ties). If the measure can be negative, Power BI sorts the {c} values "
+                      f"with no data below the negative ones; the SQL only has the values with data.")
+            if summed != order and (self.idx.columns.get((t, c)) or {}).get("data_type") == "Text":
+                self.note(f"Ties on the measure are broken by {c} (text): the target database's collation may order "
+                          f"{c} differently from Power BI (case), which changes the total when the added value is not "
+                          f"the ordering measure.")
+            return OverRows("RUNNING_SUM", Col(t, c), order, desc, summed, selected, tie=Col(t, c),
+                            tie_desc=tie_desc, k_dense=k.kind == "DENSE_RANK")
+        if k.kind == "DENSE_RANK":
+            # without a tie-break TOPN keeps every row tied at the k-th position: with a dense rank that is not the
+            # set of rows ranked at or above the row
+            return self.review("SUMX(TOPN(dense rank, ...)) without a tie-break column: check by hand")
         self.note(f"SUMX(TOPN(rank, ...)) becomes a running SUM(...) OVER (... ORDER BY the measure RANGE BETWEEN "
-                  f"UNBOUNDED PRECEDING AND CURRENT ROW): all {c} values ranked at or above the row.")
-        if k.kind == "DENSE_RANK" or len(topn) > 4:
-            # TOPN keeps exactly k rows when a tie-break column makes the order unique (and a dense rank is smaller
-            # than the row position below any tie): equal to the RANGE sum only when no two values tie. Keep the
-            # SQL, but flag it.
-            self.review(f"SUMX(TOPN({'dense rank' if k.kind == 'DENSE_RANK' else 'rank'}, ..., {c} tie-break)): the "
-                        f"SQL is exact when no two {c} values have the same measure value; with ties, Power BI keeps "
-                        f"only as many rows as the rank (the rows below a tie differ). Check the data for ties, or "
-                        f"use ROW_NUMBER() and a self-join on it")
+                  f"UNBOUNDED PRECEDING AND CURRENT ROW): all {c} values ranked at or above the row (TOPN keeps "
+                  f"the rows tied at the rank).")
         return OverRows("RUNNING_SUM", Col(t, c), order, desc, summed, selected)
 
     def date_part(self, table: str, column: str, date_col: str) -> str | None:

@@ -478,11 +478,28 @@ def test_pareto_cumulative_share(model):
     assert got == [(1, 35.0, round(35 / 81, 6)), (2, 30.0, round(65 / 81, 6)), (3, 16.0, 1.0)]
 
 
-def test_pareto_with_a_dense_rank_and_a_tie_break_is_flagged_but_keeps_its_sql(model):
-    t = _translate(model, **PARETO)["Cum Pct Dense"]
-    assert any("no two StoreID values have the same measure value" in r for r in t.reviews)
-    from pbi_insights.analyze.ir import OverRows, walk
-    assert any(isinstance(x, OverRows) and x.kind == "RUNNING_SUM" for x in walk(t.ir))
+def test_pareto_with_a_dense_rank_and_a_tie_break_is_exact_with_ties(model):
+    # one more sale puts stores 1 and 2 at 35 each (86 in all). Dense ranks: 1, 1, 2; TOPN keeps exactly that many
+    # rows, ordered by the total then StoreID: store 1 -> 35, store 2 -> 35 (only the first row), store 3 -> 70
+    extra = {**PARETO, "Cum Pct Skip TB": PARETO["Cum Pct Dense"].replace("[Store Rank]", "[Skip Rank]")}
+    plan, got = _totals(model, [("Store", "StoreID")], ["Total", "Cum Pct Dense"], extra=extra,
+                        sales_rows=[(2, 1, 5.0)])
+    assert "ROW_NUMBER() OVER" in plan.sql
+    assert got == [(1, 35.0, round(35 / 86, 6)), (2, 35.0, round(35 / 86, 6)), (3, 16.0, round(70 / 86, 6))]
+    # skip ranks 1, 1, 3: store 3 keeps three rows, 86
+    plan, got = _totals(model, [("Store", "StoreID")], ["Cum Pct Skip TB"], extra=extra, sales_rows=[(2, 1, 5.0)])
+    assert got == [(1, round(35 / 86, 6)), (2, round(35 / 86, 6)), (3, 1.0)]
+
+
+def test_pareto_with_a_dense_rank_and_a_tie_break_without_ties(model):
+    plan, got = _totals(model, [("Store", "Region"), ("Store", "StoreID")], ["Cum Pct Dense"], extra=PARETO)
+    # per region: East 35 / 65, 65 / 65; West 16 / 16
+    assert got == [("East", 1, round(35 / 65, 6)), ("East", 2, 1.0), ("West", 3, 1.0)]
+
+
+def test_pareto_dense_rank_without_a_tie_break_needs_review(model):
+    t = _translate(model, **{**PARETO, "No TB": PARETO["Cum Pct Dense"].replace(", Store[StoreID], ASC", "")})
+    assert any("without a tie-break" in r for r in t["No TB"].reviews)
 
 
 def test_rank_cases_the_rows_cannot_reproduce_need_review(model):
@@ -732,3 +749,27 @@ def test_sum_plus_sum_stays_blank_when_both_are_blank():
     m["measures"].append({"table": "Sales", "name": "Both", "dax": "SUM(Sales[Amount]) + SUM(Sales[Scenario])"})
     s = generic_measure_sql(Translator(ModelIndex(m)).measure("Both").ir, "tsql")
     assert "WHEN Sales.Amount IS NULL AND Sales.Scenario IS NULL THEN NULL" in s
+
+
+def test_exact_running_total_inside_a_condition_is_valid_tsql(model):
+    # T-SQL cannot select a comparison as a column: the condition stays in the final expression
+    import re
+    from pbi_insights.analyze.dax_translate import ModelIndex, Translator
+    from pbi_insights.analyze.graph import RelGraph
+    from pbi_insights.analyze.querygen import Dim, MeasureSpec, QueryBuilder
+    extra = {**PARETO, "If Cum": "IF([Total] > 20, [Cum Pct Dense])"}
+    plan, got = _totals(model, [("Store", "StoreID")], ["If Cum"], extra=extra, sales_rows=[(2, 1, 5.0)])
+    assert got == [(1, round(35 / 86, 6)), (2, round(35 / 86, 6))]      # store 3 (16) is not over 20
+    model["measures"] += [{"table": "Sales", "name": n, "dax": d} for n, d in extra.items()]
+    graph = RelGraph(model["relationships"])
+    ir = Translator(ModelIndex(model), graph).measure("If Cum").ir
+    sql = QueryBuilder(graph, dialect="tsql").build([Dim("Store", "StoreID", "StoreID")],
+                                                    [MeasureSpec("If Cum", "", ir)], [], []).sql
+    assert not re.search(r"(>|<|=|IS NULL)\s*AS _p\d", sql), sql
+
+
+def test_exact_running_total_measure_sql_points_to_the_insight(model):
+    from pbi_insights.analyze.planner import generic_measure_sql
+    t = _translate(model, **PARETO)["Cum Pct Dense"]
+    s = generic_measure_sql(t.ir, "tsql")
+    assert "RANGE BETWEEN" not in s and "see the insight SQL" in s
