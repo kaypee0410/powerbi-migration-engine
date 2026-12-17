@@ -2,10 +2,12 @@
 (<slug>_incorta_workbook.xlsx in the package, replacing the build-plan workbook): every cell of every moved sheet is
 identical to the release before the split (value, number format, font, fill, alignment, column widths, row heights,
 freeze panes, filters, merged cells, links), and so is every sheet that stays in the migration workbook (the Plan
-sheet apart, where the Incorta sections became one line). The Overview keeps its rows (only its title changed).
+sheet apart, where the Incorta sections became one neutral line; REMOVED_COLUMNS apart, the Incorta columns that
+duplicate the Incorta Workbook; NEUTRAL_NOTES apart, the Incorta wording of measure notes, kept in the package now). The Overview keeps its rows (only its title changed).
 
 Before = the code of BASE (git archive), after = this tree, both run on the same file in a subprocess with the same
-library (PBI_LIBRARY_DIR: the evidence counts are data, not layout) and the same hash seed. Both plans must be
+library (PBI_LIBRARY_DIR: the evidence counts are data, not layout; BASE reads it merged, in its one-folder layout)
+and the same hash seed. Both plans must be
 identical first, so a sheet that differs can only be layout. A neutral dict model in the fast suite; the two smallest
 files of samples/ in the corpus suite (skipped without them)."""
 from __future__ import annotations
@@ -14,6 +16,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -25,6 +28,8 @@ import pytest
 openpyxl = pytest.importorskip("openpyxl")
 
 from pbi_insights.incorta.sheets import SHEETS  # noqa: E402
+from pbi_insights.pipeline import PATTERN_NOTES  # noqa: E402
+from pbi_insights.targets.incorta.adapter import NOTE_ADVICE  # noqa: E402
 
 from test_incorta_tabs import model_and_layout  # noqa: E402
 
@@ -49,12 +54,31 @@ def base_tree(tmp_path_factory):
     d = tmp_path_factory.mktemp("base_tree")
     with tarfile.open(fileobj=io.BytesIO(tar.stdout)) as t:
         t.extractall(d, filter="data")
+    _flat_library(d / "library")
     return d
+
+
+def _flat_library(root: Path) -> None:
+    """This tree's library merged with Incorta (load("incorta")), written in BASE's one-folder layout
+    (incorta_capabilities.yaml, implementations inside the patterns, one sql/ folder)."""
+    import yaml
+    from pbi_insights.library import load
+    L = load("incorta")
+    for rel, doc in L.documents().items():
+        f = root / ("incorta_capabilities.yaml" if rel.endswith("/capabilities.yaml") else rel)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    (root / "sql").mkdir(exist_ok=True)
+    for d in L.sql_dirs:
+        for f in Path(d).glob("*.sql"):
+            shutil.copyfile(f, root / "sql" / f.name)
+    shutil.copyfile(ROOT / "library" / "schema.json", root / "schema.json")
 
 
 def _run(tree: Path, src: Path, out: Path) -> dict:
     out.mkdir(parents=True)
-    env = dict(os.environ, PYTHONHASHSEED="0", PBI_LIBRARY_DIR=str(ROOT / "library"))
+    lib_dir = tree / "library" if (tree / "library" / "incorta_capabilities.yaml").is_file() else ROOT / "library"
+    env = dict(os.environ, PYTHONHASHSEED="0", PBI_LIBRARY_DIR=str(lib_dir))
     res = subprocess.run([sys.executable, "-c", RUN, str(tree), str(src), str(out)], cwd=out, env=env,
                          capture_output=True, text=True, timeout=1800)
     assert res.returncode == 0, res.stderr[-2000:]
@@ -71,15 +95,22 @@ def _color(c) -> str:
 
 
 LATER_COLUMNS = ("Joins used",)                  # columns added after BASE (one measure's joins): not compared
-LATER_HEADERS = {"Incorta formula": "Incorta (draft)"}    # the Measures sheet's header renamed after BASE
+# Incorta columns the migration workbook dropped after BASE (they are in the Incorta Workbook), by sheet; the
+# Measures header is BASE's name for "Incorta formula"
+REMOVED_COLUMNS = {"Tabs": ("Incorta class", "Why MV"), "Measures": ("Incorta (draft)",),
+                   "Appendix - Build Plan": ("Incorta",)}
+# the Incorta wording of a pattern note BASE showed in the migration workbook -> its neutral text now (A5 follow-ups)
+NEUTRAL_NOTES = {PATTERN_NOTES[k].removesuffix(end) + inc: PATTERN_NOTES[k] for k, (end, inc) in NOTE_ADVICE.items()}
+PACKAGE_LINE = ("Each selected target's build is in its own package, next to this workbook (one folder and one zip "
+                "per target).")
 
 
-def snap(ws, skip=()) -> dict:
+def snap(ws, skip=(), drop=(), neutral=False) -> dict:
     """Everything a sheet shows: each cell's value and look, the column widths, row heights, panes, merges, links.
-    A column added after BASE (LATER_COLUMNS) is left out and the columns after it move back one; formula text is
-    compared in the base tag's DIVIDE form (_formula_text)."""
+    A column added after BASE (LATER_COLUMNS) or named in drop is left out and the columns after it move back one;
+    formula text is compared in the base tag's DIVIDE form (_formula_text); neutral: NEUTRAL_NOTES applied."""
     from openpyxl.utils import get_column_letter
-    later = sorted(c.column for c in ws[1] if c.value in LATER_COLUMNS) if ws.max_row else []
+    later = sorted(c.column for c in ws[1] if c.value in LATER_COLUMNS + tuple(drop)) if ws.max_row else []
 
     def col(i: int) -> int | None:
         return None if i in later else i - sum(1 for j in later if j < i)
@@ -88,8 +119,9 @@ def snap(ws, skip=()) -> dict:
         for c in row:
             if c.coordinate in skip or (c.value is None and not c.has_style) or col(c.column) is None:
                 continue
-            value = LATER_HEADERS.get(c.value, c.value) if c.row == 1 and ws.title == "Measures" else c.value
-            value = _formula_text(value)                 # DIVIDE's blank test in the base tag's form
+            value = _formula_text(c.value)               # DIVIDE's blank test in the base tag's form
+            for inc, neu in NEUTRAL_NOTES.items() if neutral and isinstance(value, str) else ():
+                value = value.replace(inc, neu)
             cells[f"{get_column_letter(col(c.column))}{c.row}"] = (
                 value, c.number_format, c.font.b, c.font.i, c.font.sz, _color(c.font.color),
                 c.fill.fill_type, _color(c.fill.fgColor), c.alignment.wrap_text,
@@ -185,11 +217,15 @@ def check_split(before: dict, after: dict) -> list[str]:
     skip = ("A1", f"B{gen_new}")                     # the title (Incorta Workbook) and the run time
     assert snap(new_inc["Overview"], skip) == snap(old_bp["Overview"], skip)
     assert new_inc["Overview"]["A1"].value == "Incorta Workbook"
-    # the migration workbook: the same sheets without the Incorta ones, unchanged; the Plan sheet up to its summary
+    # the migration workbook: the same sheets without the Incorta ones, unchanged but for REMOVED_COLUMNS; the Plan
+    # sheet up to its summary
     assert new_mig.sheetnames == [n for n in old_mig.sheetnames if n not in SHEETS]
+    for name, cols in REMOVED_COLUMNS.items():
+        old_head = [c.value for c in old_mig[name][1]]
+        assert all(h in old_head for h in cols), (name, cols)       # the columns BASE had, by their BASE names
     for name in new_mig.sheetnames:
         if name != "Plan":
-            assert snap(new_mig[name]) == snap(old_mig[name]), name
+            assert snap(new_mig[name]) == snap(old_mig[name], drop=REMOVED_COLUMNS.get(name, ()), neutral=True), name
             compared.append(name)
     old_plan, new_plan = old_mig["Plan"], new_mig["Plan"]
     gen = next(c.row for c in old_plan["B"] if c.value == "Generated")
@@ -197,8 +233,7 @@ def check_split(before: dict, after: dict) -> list[str]:
     for r in range(1, gen):                          # the summary rows above the run time
         assert [new_plan.cell(r, c).value for c in range(1, width + 1)] == \
                [old_plan.cell(r, c).value for c in range(1, width + 1)], f"Plan row {r}"
-    line = new_plan.cell(gen + 2, 2).value
-    assert line.startswith("The Incorta build is in the Incorta package (") and "_incorta_workbook.xlsx" in line
+    assert new_plan.cell(gen + 2, 2).value == PACKAGE_LINE
     with zipfile.ZipFile(after["zip"]) as z:
         assert after["incorta"].name in z.namelist()
     return compared

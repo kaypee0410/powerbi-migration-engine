@@ -1,27 +1,32 @@
 # Pattern library
 
 The rules that turn a Power BI measure, visual or tab into an Incorta design are data in `library/`. The engine
-(`analyze/incorta_homes.py`, `analyze/tabs.py`, `incorta/plan.py`, `incorta/neverblank.py`) reads them through
+(`analyze/shapes.py`, `analyze/tabs.py`, `targets/incorta/homes.py`, `targets/incorta/tabs.py`, `incorta/plan.py`,
+`incorta/neverblank.py`) reads them through
 `pbi_insights/library` and keeps only the detectors: the Python that recognises a DAX shape or a model situation.
 Which rule applies, which home it gives, which Incorta formula, SQL template, check text, decision text and note the
 output carries: all of that comes from the library.
 
 ```
 library/
-  functions.yaml              DAX function -> groups, Incorta template, Spark SQL template, layers, notes, sources
-  incorta_capabilities.yaml   homes (earliest to latest), tab classes, what each Incorta layer supports, sources
-  patterns/<family>.yaml      one file per pattern family; one entry per pattern
-  sql/<name>.sql              SQL templates (lines starting with --! are notes, dropped when loaded)
+  functions.yaml              DAX function -> groups, implicit aggregate, prerequisite, notes, sources
+  patterns/<family>.yaml      one file per pattern family; one entry per pattern (the meaning, no target keys)
+  sql/<name>.sql              generic SQL templates (lines starting with --! are notes, dropped when loaded)
   schema.json                 JSON Schema of all of the above
+  targets/incorta/            merged into the meaning by the loader (load("incorta"); lib() is that merge)
+    functions.yaml            per DAX function: Incorta template, Spark SQL template, layers, implicit function
+    capabilities.yaml         homes (earliest to latest), tab classes, what each Incorta layer supports, sources
+    implementations/<id>.yaml the pattern's `implementations` (and `date_parts.incorta`)
+    sql/<name>.sql            the MV SQL templates
 ```
 
 ## How the engine reads it
 
-- **Rule table.** Every pattern with an `order` is a row of the measure rule table (`incorta_homes.RULES`), in
+- **Rule table.** Every pattern with an `order` is a row of the measure rule table (`targets/incorta/homes.py RULES`), in
   `order`. Its detector is either `kind: functions` (the measure calls a function of one of the listed
-  `functions.yaml` groups), `kind: shape` (a named Python detector in `HomeEngine.SHAPES`) or `kind: context` (decided
+  `functions.yaml` groups), `kind: shape` (a named Python detector in `Shapes.SHAPES`, `analyze/shapes.py`) or `kind: context` (decided
   by the tab, `ignore_filter`). `applies_to` says whether it runs on measures, calculated columns or both. A measure's
-  home is the latest home among its matching rules and its dependencies (`incorta_capabilities.yaml` `homes`, in
+  home is the latest home among its matching rules and its dependencies (`targets/incorta/capabilities.yaml` `homes`, in
   order); `todo` (the home with `decide: true`) wins over every other home; a tie goes to the lower `order`.
   A measure keeps its own home: only the insight-level homes of what it uses pass up (its formula expands theirs in
   the same insight). An `mv` measure it uses is read from `<Y>_MV` (`mv_read` prerequisite; the MV stores Y as
@@ -41,7 +46,7 @@ library/
   keeps a function out of the known set (a measure that calls it is `unclassified`). `implicit` maps a visual's
   implicit aggregate (Sum, CountDistinct ...) to its Incorta function; `prereq` makes TREATAS / CROSSFILTER /
   USERELATIONSHIP schema prerequisites.
-- **Usage.** Some shape detectors read where the measure is used (`ctx["usage"]`, from `TabAnalyzer.usage()`: per
+- **Usage.** Some shape detectors read where the measure is used (`ctx["usage"]`, from `TabModel.usage()`: per
   visual that shows the measure or a measure that depends on it, its grouping columns and its slicer / page / report /
   visual filter columns). A column that crosses a many-to-many relationship to reach the aggregated table (directly
   or through a dimension) is a `m2m_slicer` prerequisite with a High Manual Check (no MV is exact); the
@@ -52,7 +57,7 @@ library/
   default; automatic date levels (`T[Date].[Month]`) read that level of the date column; ISINSCOPE is known per
   insight from its grouping (`selector_in_scope`). `selector` (todo) is what no case resolves (ISFILTERED, a
   HASONEVALUE guard, a visual that neither groups nor filters by the column). A measure on no tab keeps the todo.
-- **Presentation variables.** `incorta_capabilities.yaml` `presentation_variables` (sources: the Incorta docs on
+- **Presentation variables.** `targets/incorta/capabilities.yaml` `presentation_variables` (sources: the Incorta docs on
   presentation, derived and global variables): `ref_syntax` `${name}`, the layers that may read one (insight formula
   pills, insight and dashboard filters; never physical / MV formula columns, Analyzer views, prompt defaults or
   the business view), `multi_select: false`, `result_sets: false`. A measure that reads one is placed per insight,
@@ -120,12 +125,12 @@ an experiment); the default is `library/` in the repository.
 1. **Find the family.** Pick the file in `library/patterns/` whose description fits, or add a file (`family`,
    `description`, `patterns`).
 2. **Write the entry.** Required: `id` (snake_case, unique in the library), `title`, `dax_shape` (`description`,
-   `detector`, `applies_to`), `context` (when it applies, in words), `implementations` (one per layer: `layer`,
-   `incorta`, `sql_template`, `result_set`), `known_differences`, `sources` (keys of `incorta_capabilities.yaml`
+   `detector`, `applies_to`), `context` (when it applies, in words), `known_differences`, `sources` (keys of `targets/incorta/capabilities.yaml`
    `sources`), `verified` (`tests` that cover it; the evidence counts `reports_hit`, `measures_hit`,
    `reconciled_match`, `reconciled_accepted`, `reconciled_unexplained`, `reconciled_not_run` are written by
    `python tools/corpus.py evidence` / `reconcile` from the golden plans and the corpus reconcile results, never by
-   hand). A rule-table row also needs `order`, `home`, `reason`, `needs_check`. Status: candidate (fewer than 2
+   hand). A rule-table row also needs `order`, `home`, `reason`, `needs_check`. The Incorta `implementations` (one per
+   layer: `layer`, `incorta`, `sql_template`, `result_set`) go in `library/targets/incorta/implementations/<id>.yaml`. Status: candidate (fewer than 2
    reports, no reconciled match), seen (2+ reports, no reconciled match), verified (a reconciled match, no unexplained
    difference), disputed (a reconciled difference no recorded decision covers); engine mechanisms have none. A
    candidate rule of the home rule table or of `evidence.marks.insight` marks the insights built on it ("Rule
@@ -133,7 +138,7 @@ an experiment); the default is `library/` in the repository.
    rule: record it in the insight's `plan_rules` (plan.py `_plan_rule`) so the evidence sees it.
 3. **Functions.** A new DAX function goes into `functions.yaml` with its `groups`. Quote names YAML would read as
    something else (`"TRUE"`, `"FALSE"`, `"NULL"`, `"ON"`, `"NO"`); the loader refuses an unquoted one.
-4. **Detector.** Only for a new `shape`: add `shape_<name>` to `HomeEngine` and to `HomeEngine.SHAPES`.
+4. **Detector.** Only for a new `shape`: add `shape_<name>` to `Shapes` and to `Shapes.SHAPES` (`analyze/shapes.py`).
 5. **Texts.** Put every new output text in the pattern's `checks` or `texts` and read it with `T()`. Never write a
    report name, tab name or insight id into the library or the code: they arrive as fields.
 6. **Test.** A unit test for the shape (`tests/test_incorta_homes.py` style), `python -m pytest -q tests/test_library.py`
@@ -182,15 +187,18 @@ page in `sources`: the library says what Incorta can do, it does not guess.)
        home: mv
        reason: "no insight-level percentile: computed in an MV"
        needs_check: false
-       implementations:
-         - layer: mv
-           incorta: "MV column PERCENTILE(<expr>, <k>) at the insight grain"
-           sql_template: null
-           result_set: null
        known_differences:
          - "PERCENTILE in Spark interpolates like PERCENTILEX.INC; check one value with Power BI."
        sources: [incorta-aggregation]
        verified: {tests: [tests/test_incorta_homes.py]}
+   ```
+   and `library/targets/incorta/implementations/percentile.yaml`:
+   ```yaml
+   implementations:
+     - layer: mv
+       incorta: "MV column PERCENTILE(<expr>, <k>) at the insight grain"
+       sql_template: null
+       result_set: null
    ```
 
 3. `tests/test_incorta_homes.py`: a case with a small neutral model (a `Sales` table with `Amount`) asserting that the

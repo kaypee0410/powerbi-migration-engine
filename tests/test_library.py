@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import shutil
 import string
 from pathlib import Path
@@ -9,7 +10,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from pbi_insights.analyze import incorta_homes as homes
+from pbi_insights.analyze import shapes
+from pbi_insights.targets.incorta import homes
 from pbi_insights.analyze.dax_translate import AGG, ITER, SIMPLE_SCALAR
 from pbi_insights.library import ROOT, Library, LibraryError, lib
 
@@ -29,15 +31,15 @@ def test_rule_table_matches_translator_function_sets():
     L = lib()
     assert homes.RULE_BY_ID["aggregate"].match[1] == set(AGG) | set(ITER) | {"COUNTROWS", "COUNTBLANK"}
     assert L.group("iterator") == set(ITER)
-    assert set(SIMPLE_SCALAR) <= homes.KNOWN_FNS
-    assert set(homes.PREREQ_FNS) == {"TREATAS", "CROSSFILTER", "USERELATIONSHIP"}
+    assert set(SIMPLE_SCALAR) <= shapes.KNOWN_FNS
+    assert set(shapes.PREREQ_FNS) == {"TREATAS", "CROSSFILTER", "USERELATIONSHIP"}
     assert all(isinstance(n, str) for n in L.functions)          # TRUE / FALSE quoted in functions.yaml
 
 
 def test_every_shape_detector_exists_and_is_used():
     used = {p["dax_shape"]["detector"]["name"] for p in lib().rule_patterns()
             if p["dax_shape"]["detector"]["kind"] == "shape"}
-    assert used == set(homes.HomeEngine.SHAPES)
+    assert used == set(shapes.Shapes.SHAPES)
 
 
 def test_templates_are_format_strings():
@@ -85,7 +87,7 @@ def test_every_template_the_code_names_exists():
         n += 1
         try:
             if pid is None:
-                assert (ROOT / "sql" / f"{key}.sql").is_file()
+                L.sql_text(key)                    # library/sql, else library/targets/incorta/sql
             else:
                 L.template(pid, key)
         except (LibraryError, AssertionError):
@@ -153,3 +155,65 @@ def test_presentation_variable_reference_is_one_setting(monkeypatch):
         set(L.capabilities["sources"]) and L.pv["sources"]
     monkeypatch.setitem(L.capabilities["presentation_variables"], "ref_syntax", "SYNTAX({name})")
     assert L.pv_ref("pv_x") == "SYNTAX(pv_x)"
+
+
+TARGET_FUNCTION_KEYS = {"incorta", "spark_sql", "layers"}
+MV_TEMPLATES = {"calendar_column", "filter_values_mv", "flag_column", "flag_wrap", "flags_mv_base",
+                "period_copy_block", "prior_period_block", "tab_mv_header"}
+
+
+def test_neutral_library_validates_without_target_keys():
+    """load(None) is the meaning only: no Incorta keys, implementations, capabilities or MV templates, and it
+    validates (schema and cross-references) without them."""
+    pytest.importorskip("jsonschema")
+    from pbi_insights.library import load
+    L = load(None)
+    assert L.functions and L.patterns and not L.capabilities
+    assert not [n for n, f in L.functions.items()
+                if TARGET_FUNCTION_KEYS & set(f) or "incorta_function" in (f.get("implicit") or {})]
+    assert not [pid for pid, p in L.patterns.items()
+                if "implementations" in p or "incorta" in (p.get("date_parts") or {})]
+    assert not MV_TEMPLATES & {p.stem for p in (ROOT / "sql").glob("*.sql")}
+    with pytest.raises(LibraryError):
+        L.sql("flag_column")
+
+
+GOLDEN_LIBRARY = REPO / "tests" / "corpus" / "_golden" / "library_incorta.json"   # made on main, git-ignored
+
+
+def test_incorta_merge_equals_today():
+    """load("incorta") (meaning + library/targets/incorta) is the library as loaded before the split: documents,
+    patterns, SQL templates and every accessor the engine reads."""
+    if not GOLDEN_LIBRARY.is_file():
+        pytest.skip("no snapshot of the library before the split (tests/corpus/_golden/library_incorta.json)")
+    import pbi_insights.library as lm
+    golden = json.loads(GOLDEN_LIBRARY.read_text(encoding="utf-8"))
+    L = lm.load("incorta")
+    assert L is lm.lib()
+    now = {
+        "functions": L.functions, "capabilities": L.capabilities, "families": L.families, "patterns": L.patterns,
+        "sql": {n: L.sql_text(n) for n in golden["sql"]},
+        "accessors": {
+            "LAYERS": list(lm.LAYERS), "home_order": list(L.home_order), "todo_home": L.todo_home,
+            "direct_homes": sorted(L.direct_homes), "tab_classes": list(L.tab_classes), "pv": L.pv,
+            "pv_ref": L.pv_ref("x"),
+            "convert": {k: L.convert(k, "$x") for k in ("string_as_long", "string_as_double", "long_as_string")},
+            "implicit": {k: list(v) for k, v in L.implicit.items()},
+            "prereqs": {k: list(v) for k, v in L.prereqs.items()},
+            "known_functions": sorted(L.known_functions), "date_parts": L.date_parts(),
+            "rule_patterns": [p["id"] for p in L.rule_patterns()], "default_pattern": L.default_pattern()["id"],
+            "candidate_reports": L.candidate_reports, "mark_scope": {p: L.mark_scope(p) for p in sorted(L.patterns)},
+            "rule_status": {p: L.rule_status(p) for p in sorted(L.patterns)},
+            "incorta_function": {f: L.incorta_function(f) for f in sorted(L.functions)},
+            "groups": {g: sorted(L.group(g)) for g in sorted({g for f in L.functions.values()
+                                                             for g in f.get("groups") or []})},
+            "impl_first": {p: L.impl(p) for p in sorted(L.patterns) if L.patterns[p].get("implementations")},
+        },
+    }
+    now = json.loads(json.dumps(now, sort_keys=True, default=list))
+    for part in golden:
+        assert now[part] == golden[part], part
+    assert {p.stem for p in (ROOT / "sql").glob("*.sql")} | {p.stem for p in (ROOT / "targets" / "incorta" / "sql").glob("*.sql")} \
+        == set(golden["sql"])
+    for pid in golden["patterns"]:                     # each implementation lives in the target, under the pattern id
+        assert L.implementation(pid, "incorta") == golden["patterns"][pid]["implementations"], pid

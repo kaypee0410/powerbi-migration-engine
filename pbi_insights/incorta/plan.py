@@ -6,7 +6,7 @@ formula. Each row carries a status (Proposed / Needs design / Not needed) and it
 approve the plan row by row.
 
 Measures have one rule engine: their home, Incorta function, checks and schema prerequisites come from
-analyze/incorta_homes.py, and the tab classes from analyze/tabs.py (classify_tabs). This module keeps the tables,
+targets/incorta/homes.py, and the tab classes from targets/incorta/tabs.py (classify_tabs). This module keeps the tables,
 joins and MVs, and `placement` (where the formula is written: an insight, a business view, an insight-grain MV).
 Key and scope flags (TREATAS over a key set) become 0/1 columns on Y's source MV (_flag_columns).
 """
@@ -19,8 +19,11 @@ import re
 from collections import Counter
 
 from ..analyze.dax_parser import walk as dax_walk
-from ..analyze.dax_translate import SQL_GAP_PREFIXES, ModelIndex, Translator, fiscal_start
-from ..analyze.formulas import ToolFormula, _Unsupported
+from ..analyze.dax_translate import ModelIndex, Translator, fiscal_start
+from ..targets.incorta.adapter import note_advice
+from ..targets.incorta.capabilities import gaps as incorta_gaps
+from ..analyze.formulas import _Unsupported
+from ..targets.incorta.formula import IncortaFormula
 from ..analyze.graph import RelGraph
 from ..analyze.ir import (Agg, Bin, CalendarCount, Case, Col, CorrAgg, Fn, Lit, Lookup, Rank, Review, SafeDiv, Scalar, Star, TimeShift,
                           Total, aggs_in, children, conjuncts, context_values, ptd_ready, top_aggs, transform, walk)
@@ -72,7 +75,7 @@ VISUAL_MAP = {
 _REF = re.compile(r"^(.*)\[(.*)\]$")
 
 
-class ResultSetFormula(ToolFormula):
+class ResultSetFormula(IncortaFormula):
     """A measure's formula in the insight on a result set: an aggregate of a base measure reads the result set's
     column of that measure, sum(<rs>.<leaf>); inside a filter removal (Total) it reads the level-based total column,
     max(<rs>.<leaf>_All), which the result set computed before the removed-column filters choose rows."""
@@ -121,7 +124,7 @@ def _blank_when(n, blank_aggs: set) -> bool:
     return False
 
 
-class MVPartFormula(ToolFormula):
+class MVPartFormula(IncortaFormula):
     """A measure's formula in an insight on an insight MV that stores additive parts: each aggregate reads its part,
     sum(<mv>.<part>) when the MV's extra grain columns (dashboard filter columns, distinct count keys) split it and
     max(<mv>.<part>) when they repeat it (the same value on every MV row of an insight row); min / max for MIN / MAX;
@@ -285,7 +288,7 @@ def current_rows(ir, facts):
     return transform(ir, fn)
 
 
-class PriorPeriodFormula(ToolFormula):
+class PriorPeriodFormula(IncortaFormula):
     """A measure's formula in an insight on the prior-period MV (the fact's object): inside ago(n, part) a summed
     column of the fact reads <col>_<suffix>. Anything else in the shift (toDate, a shift of another size, a count)
     is not rendered."""
@@ -513,7 +516,7 @@ class IncortaPlanner:
 
     def formula(self, ir, level_dims=None, rank_dims=None, inline=False, plan=None):
         scope = {(d["table"], d["column"]) for d in plan.get("dims") or []} if plan is not None else None
-        f = ToolFormula("incorta", namer=self.names.full, key_of=self.key_of, level_dims=level_dims,
+        f = IncortaFormula("incorta", namer=self.names.full, key_of=self.key_of, level_dims=level_dims,
                         rank_dims=rank_dims, typer=self.ctype, pv=self._pv_refs(plan), scope=scope,
                         reads=getattr(self, "_read_subst", None))
         try:
@@ -569,7 +572,7 @@ class IncortaPlanner:
 
     def _period_column(self, t: str, c: str) -> bool:
         """A date / period column: its variable's type is date, or a word of its name is a period word
-        (incorta_capabilities.yaml presentation_variables.period_words)."""
+        (targets/incorta/capabilities.yaml presentation_variables.period_words)."""
         words = set(re.findall(r"[a-z]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", c).lower()))
         return self.pv_type(t, c) == "date" or bool(words & set(lib().pv["period_words"]))
 
@@ -579,7 +582,7 @@ class IncortaPlanner:
         variable (option a: `column = $<name>`, single-select) or a normal multi-select filter plus a separate prompt
         (option b): one Decision Log entry per report, default (a) for date / period columns and (b) for the others;
         pv_filters() writes the filters from it (again after recorded decisions). A measure reading a variable inside
-        a result set is a Manual Check (library/incorta_capabilities.yaml)."""
+        a result set is a Manual Check (library/targets/incorta/capabilities.yaml)."""
         eng = getattr(self, "home_engine", None)
         out, defaults = [], {}
         for (t, c), e in sorted((eng.pvs if eng else {}).items()):
@@ -1125,7 +1128,7 @@ class IncortaPlanner:
                 if any(isinstance(n, CorrAgg) for n in walk(ir)):
                     needs_mv = True
                     reasons.append(f"{c} aggregates the table for each row ({_corr_text(ir)})")
-                elif [r for r in tr.reviews if not r.startswith(SQL_GAP_PREFIXES)]:
+                elif tr.source_reviews or incorta_gaps(ir, tr.functions):
                     needs_mv = True
                     reasons.append(f"{c}: {tr.reviews[0]}")
                 elif self.formula(ir)[0] is None:
@@ -1145,7 +1148,7 @@ class IncortaPlanner:
                 inline = bool(deps.get(c))
                 ir = self.translator.calc_column(name, c, inline_calc=True).ir if inline else tr.ir
                 text, used = self.formula(ir)
-                notes = list(tr.notes)
+                notes = [note_advice(n) for n in tr.notes]
                 if inline:
                     notes.append(f"repeats the logic of {', '.join(deps[c])}: an Incorta formula column cannot use another "
                                  f"formula column of the same table")
@@ -1342,10 +1345,10 @@ class IncortaPlanner:
 
     # ---- the one rule engine for measures, and the tab classes ------------------------------------------
     def _tab_engine(self):
-        """Measure homes from analyze/incorta_homes.py; tab classes, checks and schema prerequisites from
-        analyze/tabs.py. A failure keeps the homes (engine alone) and leaves the tabs empty, with a warning."""
-        from ..analyze.incorta_homes import HomeEngine
-        from ..analyze.tabs import TabAnalyzer
+        """Measure homes from targets/incorta/homes.py; tab classes, checks and schema prerequisites from
+        targets/incorta/tabs.py. A failure keeps the homes (engine alone) and leaves the tabs empty, with a warning."""
+        from ..targets.incorta.homes import HomeEngine
+        from ..targets.incorta.tabs import TabAnalyzer
         self.tab_closure = {"tabs": [], "counts": {}, "settings": {}, "warnings": []}
         self.home_engine = None
         try:
@@ -1613,7 +1616,7 @@ class IncortaPlanner:
     def _tab_homes(self) -> dict:
         """Measure -> its latest home over the tabs (a removal that clears a tab's slicer makes it ignore_filter:
         result_set), with the insights where it is computed over a result set and the filter columns it ignores."""
-        from ..analyze.incorta_homes import RULE_BY_ID, later
+        from ..targets.incorta.homes import RULE_BY_ID, later
         out: dict[str, dict] = {}
         for t in self.tab_closure.get("tabs", []):
             for m in t.get("measures", []):
@@ -1644,7 +1647,7 @@ class IncortaPlanner:
         """(kind, key) of the measure's outer expression, through CALCULATE, VAR ... RETURN and [measure] aliases:
         ratio (DIVIDE, /), avg, distinct (the counted column), add (SUM / COUNT kinds), min, max, else finished."""
         from ..analyze.dax_parser import DaxSyntaxError
-        from ..analyze.incorta_homes import _vars
+        from ..analyze.shapes import _vars
         canon = self.idx.measure(name) or name
         ast = self.home_engine.ast(canon, (self.idx.measures.get(canon) or {}).get("dax") or "")
         if isinstance(ast, DaxSyntaxError) or depth > 4:
@@ -1681,7 +1684,7 @@ class IncortaPlanner:
         """<Y>_MV: grain = the columns the visuals that use Y group and filter by (+ the counted key of a distinct
         count); Y stored as additive parts by its shape, so readers that sum or divide over it stay right with
         several or no values selected; finished values (single-select filters, High check) when it has none."""
-        from ..analyze.incorta_homes import measure_mv
+        from ..targets.incorta.homes import measure_mv
         eng, names = self.home_engine, self.names
         name = measure_mv(y)
         obj = f"{names.schema}.{name}"
@@ -1755,7 +1758,7 @@ class IncortaPlanner:
         for m in self.measures:
             tr = m.get("translation")
             ir = tr.ir if tr is not None else None
-            hard = [r for r in (tr.reviews if tr else []) if not r.startswith(SQL_GAP_PREFIXES)]
+            hard = (tr.source_reviews + incorta_gaps(ir, tr.functions)) if tr else []
             view = ident(m.get("display_folder") or m["table"])
             self.names.views[m["name"]] = view
             base_name, n = ident(m["name"]), 2
@@ -1792,14 +1795,15 @@ class IncortaPlanner:
             for r in h.reads:                        # the reviews of an mv measure it reads stay in that MV
                 ytr = (self.mindex.get(r["ref"]) or {}).get("translation")
                 if ytr is not None and ytr.ir is not None and ir is not None and repr(ytr.ir) in repr(ir):
-                    hard = [x for x in hard if x not in (ytr.reviews or [])]
+                    hard = [x for x in hard if x not in (ytr.reviews or []) + incorta_gaps(ytr.ir, ytr.functions)]
                 elif not r["column"]:
                     row["notes"].append(T("mv_read", "note_reader_context", ref=f"[{r['ref']}]", mv=r["mv"],
                                           parts=", ".join(p["column"] for mv in self.mvs if mv["name"] == r["mv"]
                                                           for p in mv.get("parts") or [])))
             for b in h.blocked_by:                   # what it waits for is that measure's design, not its own
                 btr = (self.mindex.get(b) or {}).get("translation")
-                hard = [x for x in hard if x not in ((btr.reviews or []) if btr is not None else [])]
+                hard = [x for x in hard if x not in (((btr.reviews or []) + incorta_gaps(btr.ir, btr.functions))
+                                                     if btr is not None else [])]
             ignore_on = th["ignore_on"] if th else []
             if ignore_on:
                 row["checks"] = list(dict.fromkeys(row["checks"] + th["checks"]))
@@ -3678,11 +3682,13 @@ class IncortaPlanner:
 
     # ---- decisions and manual checks --------------------------------------------------------------------------
     def _model_decisions(self):
+        from ..targets.incorta.adapter import incorta_advice     # the plan is built before data["incorta"] exists
+        advice = incorta_advice(self.data)["decisions"]
         for d in self.data.get("decisions") or []:
             did, text, options, rec = (list(d) + ["", "", "", ""])[:4]
             if str(text).startswith(("First target tool", "Where the logic lives")):
                 continue                    # answered by the spec: Incorta, logic placed layer by layer
-            self.decision("Workbook finding", text, options, rec, f"from the migration workbook ({did})",
+            self.decision("Workbook finding", text, advice.get(text, options), rec, f"from the migration workbook ({did})",
                           source="Workbook", rule="workbook_finding", about=[did])
         composite = [j for j in self.joins if j.get("composite_from")]
         if composite:
@@ -4386,7 +4392,7 @@ def measure_status(rows: list[dict]) -> dict:
 def classify_tabs(plan: dict) -> dict:
     """The tab step of the build: Incorta Tabs and Schema Prereqs rows, the tab class / result set / checks of
     each insight, and the counts by tab class and by measure home."""
-    from ..analyze.tabs import CLASSES
+    from ..targets.incorta.tabs import CLASSES
     closure = plan.get("tab_closure") or {"tabs": [], "counts": {}}
     tabs = closure.get("tabs", [])
     plan["tabs"] = [{"tab": t["name"], "class": t["class"], "facts": t.get("facts", []), "dims": t.get("dims", []),

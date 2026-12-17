@@ -1,4 +1,4 @@
-"""Selector cases end to end (pbi_insights.analyze.incorta_homes selector_*, incorta/plan.py presentation variables).
+"""Selector cases end to end (pbi_insights.analyze.shapes selector_*, incorta/plan.py presentation variables).
 
 Model: Sales -> Product; Limit and Metric are disconnected tables (no relationship).
 One tab: a table grouped by Product[Category] with
@@ -217,9 +217,9 @@ def test_a_recorded_choice_overrides_the_default(plan, tmp_path):
     ("long", 5, "$p", None)])                                            # same type: as is
 def test_documented_conversions_only(typ, alt, want, used):
     """2. Incorta's conversion functions: long(double), int(double), double(string), string(int)."""
-    from pbi_insights.analyze.formulas import ToolFormula
+    from pbi_insights.targets.incorta.formula import IncortaFormula
     from pbi_insights.analyze.ir import Col, Lit
-    f = ToolFormula("incorta", typer=lambda t, c: typ, pv={("T", "c"): "$p"})
+    f = IncortaFormula(typer=lambda t, c: typ, pv={("T", "c"): "$p"})
     assert f._pv_typed("$p", Col("T", "c"), Lit(alt)) == want
     assert (used in f.used) if used else not [u for u in f.used if u.startswith("pv_convert")]
 

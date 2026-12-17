@@ -1,8 +1,8 @@
 # PBI Extraction Insights
 
 Local web app + CLI that decodes a Power BI file (.pbix / .pbit / .bim) and writes a migration workbook
-(Excel) and, optionally, a build package for rebuilding the report in Incorta. Incorta only: generated SQL is
-always Spark SQL (`pipeline.SQL_DIALECT`), there is no dialect option and no QuickSight/Tableau output.
+(Excel) and, optionally, a build package for rebuilding the report in Incorta. Targets: Incorta today; QuickSight and Tableau planned
+(stubs under pbi_insights/targets/). Rules for agents are in AGENTS.md: @AGENTS.md
 This file is a starter: grow it as the project grows (decisions, conventions, gotchas).
 
 ## Commands (Windows, from the project folder with .venv active)
@@ -15,12 +15,18 @@ This file is a starter: grow it as the project grows (decisions, conventions, go
 
 ## How it works
 `pbi_insights/pipeline.py` runs these steps; each lives in its own module:
-1. `extract/package.py` opens the zip. `extract/layout.py` reads pages, visuals, fields, filters, sorts
+1. `sources/pbix_file.py` (`PbixFileSource.open` -> `SourceBundle`: report, model, sources, data, provenance) runs
+   steps 1-3. `extract/package.py` opens the zip. `extract/layout.py` reads pages, visuals, fields, filters, sorts
    (legacy `Report/Layout` and PBIR). Visual IDs are `<page prefix>-<nn>`, e.g. `OV-02`.
 2. `extract/model.py` reads the semantic model: VertiPaq via pbixray for .pbix, TMSL JSON for .pbit/.bim.
 3. `extract/mquery.py` decodes Power Query M (connector, server, database, native SQL, renames, types);
    `extract/sqllineage.py` parses the native SQL with sqlglot (objects, column lineage, risky patterns).
-4. `analyze/dax_parser.py` -> `analyze/dax_translate.py` -> IR (`analyze/ir.py`) -> `analyze/sqlrender.py`.
+4. `analyze/dax_parser.py` -> `analyze/dax_translate.py` -> IR (`analyze/ir.py`) -> `analyze/sqlrender.py`. The IR
+   contract: `ir.to_json` / `from_json` (`IR_VERSION`, `pbi_insights/contracts/ir.schema.json`), and `ir.fingerprint`
+   (shape hash, no names or literals); the inventory JSON writes the IR this way, plus `ir_version` and `provenance`.
+   The core reviews only what the DAX cannot express (`Translation.source_reviews`); a target's own limits are its
+   `gaps(ir, functions)`. Translator notes are neutral; Incorta's wording is `targets/incorta/adapter.note_advice`
+   (shown in its package, kept in `data["incorta"]["advice"]["measure_notes"]`).
 5. `analyze/planner.py` + `analyze/querygen.py`: one build plan and one reference SQL query per visual.
 6. `analyze/sources.py` (target views), `analyze/findings.py`, `analyze/formulas.py` (tool drafts),
    `analyze/profile.py` (optional: profile saved data, test-run every query on SQLite).
@@ -37,25 +43,34 @@ This file is a starter: grow it as the project grows (decisions, conventions, go
    Plan sheet says in one line that the build is in the package) and the Incorta Workbook
    (`<slug>_incorta_workbook.xlsx`, `incorta/sheets.py`: Overview, then `SHEETS` in build order), a file of the
    package only (the page links the zip, never the Incorta Workbook on its own).
-   Power Query: `mlang.py` parses M into a tuple AST; `m2sql.py` translates each query step by step to Spark
-   SQL (Rel = the table so far, one CTE per group of steps) and `PowerQueryGraph` orders the queries by their
-   references (one physical table per external source, one `<query>_MV` per query with steps); `verify.py`
+   Power Query: `powerquery/mlang.py` parses M into a tuple AST; `powerquery/graph.py` (`QueryGraph`, neutral:
+   refs, navigation split, order, unique names from a `namer` callable) orders the queries by their references;
+   `m2sql.py` translates each query step by step to Spark SQL (Rel = the table so far, one CTE per group of steps)
+   and `PowerQueryGraph(QueryGraph)` names them for Incorta (one physical table per external source, one
+   `<query>_MV` per query with steps); `verify.py`
    runs each MV in DuckDB on the rows saved in the .pbix (`check_graph`, `run_query`, `run_chain`).
-9. Tabs (with `--incorta`, step "Classify tabs"): `analyze/incorta_homes.py` is the one rule engine for measure
-   homes (plan.py keeps tables, joins, MVs and the formula `placement`); `analyze/tabs.py` classifies each tab
+9. Tabs (with `--incorta`, step "Classify tabs"): `analyze/shapes.py` (core) matches each measure and calculated
+   column to library patterns with no home (`Shapes.match` -> `PatternMatch`, the analysis output's `pattern_matches`)
+   in the tab context of `analyze/tabs.py` (`TabModel`: usage, grouping, slicers, table roles);
+   `targets/incorta/homes.py` (`HomeEngine(Shapes)`) is the one rule engine for measure homes (plan.py keeps tables,
+   joins, MVs and the formula `placement`); `targets/incorta/tabs.py` (`TabAnalyzer(TabModel)`) classifies each tab
    (static / direct / result-set / tab-mv) with checks and schema prerequisites. `plan.classify_tabs` fills the
    "Incorta Tabs" and "Schema Prereqs" sheets; key / scope flags (TREATAS over a key set) become 0/1 columns on Y's
    source MV (`_flag_columns`, `flag_sql`, checked on saved rows by `check_flags`); the package gets `tabs/`
    (tab-closure.json, one brief.md per tab). Rules: docs/INCORTA_CAPABILITIES.md.
-10. Reconcile (with `--incorta --reconcile`, after "Classify tabs"): `reconcile/truth.py` asks the open Power BI
+10. Reconcile (with `--incorta --reconcile`, after "Classify tabs"): `validation/` is the neutral reconcile
+   (`run_reconcile(plan, data, emulator_factory, truth, accepted=, namer=)`, truth `DesktopTruth` / `SavedTruth`,
+   `TruthUnavailable`); `reconcile/__init__.py` passes the Incorta pieces (emulator, `decisions.accepted`, `ident`) with
+   the old call. `validation/truth.py` asks the open Power BI
    Desktop (stdio MCP client, no extra dependency) one `SUMMARIZECOLUMNS` per insight and variant (no slicer, then
    each dashboard filter of the tab at its first value) and saves `outputs/<stem>_truth/<insight>__<variant>.csv`;
-   `reconcile/emulate.py` runs the Incorta build in DuckDB on the saved rows (derived MVs in run order, then each
-   insight: base + joins child -> parent, filters, the Incorta formula through `reconcile/formula.py`; result set =
-   CTE, Base Field per measure = one query per fact); `reconcile/compare.py` joins on the grouping values (0.01 abs
-   or 1e-6 rel) -> Match / Match (blank shown as 0) / Extra rows in Incorta / Differs / Missing rows / Not run. The
-   insight's "Reconciled" cell is its worst variant; "Reconciliation" sheet; Overview counts. Rows stay in the CSV
-   files and the workbook: summary, warnings and logs carry counts only (the AI layer reads the summary).
+   `targets/incorta/emulate.py` runs the Incorta build in DuckDB on the saved rows (derived MVs in run order, then each
+   insight: base + joins child -> parent, filters, the Incorta formula through `targets/incorta/emulate_formula.py`;
+   result set = CTE, Base Field per measure = one query per fact); `validation/compare.py` joins on the grouping
+   values (0.01 abs or 1e-6 rel) -> Match / Match (blank shown as 0) / Extra rows in Incorta / Differs / Missing
+   rows / Not run. The insight's "Reconciled" cell is its worst variant; "Reconciliation" sheet; Overview counts. Rows
+   stay in the CSV files and the workbook: summary, warnings and logs carry counts only (the AI layer reads the
+   summary).
    Details: docs/RECONCILE.md.
    Offline oracle (`tools/daxsql_oracle`): a stdio MCP server that answers connection_operations (ListLocalInstances /
    Connect: one instance per .pbix in `--folder`, titled with the file name) and dax_query_operations Execute by
@@ -65,7 +80,9 @@ This file is a starter: grow it as the project grows (decisions, conventions, go
 11. Decisions: `incorta/neverblank.py` (end of `build()`) finds measures that keep a value for a dimension member
    without fact rows (rank, ALL() benchmark, HASONEVALUE, blank-as-0 arithmetic; a Total counts only when it clears
    that dimension's filter, by `RelGraph.removal`) and writes one Decision Log entry per (fact, dimension) with
-   `accepts`. `incorta/decisions.py` applies `decisions/<stem>.json` (git-ignored, client material; keys = the entry's
+   `accepts`. `incorta/decisions.py` applies `decisions/incorta/<stem>.json` (`pipeline.decisions_file`; the old
+   `decisions/<stem>.json` is read with a warning until `tools/migrate_decisions.py --move`; git-ignored, client
+   material; keys = the entry's
    `key`: rule id + the objects it is about, `decisions.key()`, never its text or D#; older topic keys still read,
    `tools/migrate_decisions.py` rewrites them): Status "Decided" with owner, date, choice. A recorded key that matches
    no entry is "recorded decision not applied: <key>" (plan, warnings, Decision Log, corpus reconcile), never silent.
@@ -144,11 +161,12 @@ This file is a starter: grow it as the project grows (decisions, conventions, go
   plans + corpus reconcile results); never edit them by hand. Status candidate / seen / verified / disputed
   (`Library.rule_status`; a difference counts for the rules of the measures that differ, accepted ones apart). Only
   candidate rules that decide a measure home or the insight's own base / MV mark the insight; prerequisites are marked
-  on their Schema Prereqs row (`evidence.marks` in incorta_capabilities.yaml). The planner records the insight-level
+  on their Schema Prereqs row (`evidence.marks` in targets/incorta/capabilities.yaml). The planner records the insight-level
   rules it applies in `plan_rules`; a rule the counters cannot see reads 0 by mistake: record it, do not guess.
 - Corpus reconcile (`python tools/corpus.py reconcile [--refresh | --saved]`, `reconcile/corpus.py`): one file at a
   time, Desktop started and closed by the run (settings PBI_DESKTOP_* / PBI_RECONCILE_* in .env.example); finished
-  files resume from `<stem>_truth/_done.json`; a limit or gap is "Not run: <reason>", grouped by `reconcile/gaps.py`.
+  files resume from `<stem>_truth/_done.json`; a limit or gap is "Not run: <reason>", grouped by
+  `validation/gaps.py` (limits, truth) then `reconcile/gaps.py` (the Incorta emulator's gaps).
 - Date tables (marked, or a calendar: one row per date, snowflaked only to lookups) are dimensions, never a base by
   fact rules, and the base is never picked by name order (`_choose_base`).
 - Multi-fact insights (no fact reaches the others): a Base Field per measure = the fact it aggregates, with every
@@ -181,7 +199,9 @@ This file is a starter: grow it as the project grows (decisions, conventions, go
 - Time intelligence: period to date and period back / forward are translated (DATEADD / SAMEPERIODLASTYEAR /
   PARALLELPERIOD / PREVIOUSxxx / NEXTxxx by month, quarter, year -> TimeShift(ago), `ir.ago_ready`; Incorta
   ago(d, rollBack, "PART"), generic SQL by DATEADD's month-end rule, library time_shift.yaml + sql/period_back*.sql;
-  DAY shifts stay a review). Still open: a DATESxTD used as the table of an iterator (AVERAGEX(DATESYTD(...), ...)).
+  a DAY shift or a shift inside a shift by another period translates in the core as a generic SQL gap; Incorta
+  flags it through `TargetAdapter.gaps` / `targets/incorta/capabilities.py`, and its formula writer refuses it).
+  Still open: a DATESxTD used as the table of an iterator (AVERAGEX(DATESYTD(...), ...)).
 - Incorta plan round trip: read an edited Incorta Workbook back (approved rows) and regenerate the package.
 - TOPN-style measures (Top N share) have no automatic Incorta home: Decision Log + manual design.
 - Thin reports (live connection) have no model inside: export a .pbit or use the model's own .pbix.

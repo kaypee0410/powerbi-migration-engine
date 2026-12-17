@@ -1,7 +1,6 @@
 """End-to-end pipeline: PBIX -> extraction -> analysis -> (optional data checks) -> Excel workbook + JSON."""
 from __future__ import annotations
 
-import collections
 import dataclasses
 import datetime as dt
 import json
@@ -12,17 +11,16 @@ from pathlib import Path
 
 from . import __version__
 from .analyze.findings import build_decisions, build_findings
-from .analyze.formulas import tool_formulas
 from .analyze.planner import Planner
 from .analyze.profile import data_checks, error_text
-from .analyze.sources import analyze_sources, build_view, column_source, source_dialect
+from .analyze.sources import build_view, column_source, source_dialect
 from .analyze.sqlrender import Renderer, column, lookup_subquery
-from .analyze.dax_translate import AGO_PATTERN, PTD_PATTERN, SQL_GAP_PREFIXES, fiscal_start
-from .analyze.ir import ptd_ready, walk
+from .analyze.tabs import TabModel
+from .analyze.dax_translate import AGO_PATTERN, PTD_PATTERN, fiscal_start
+from .analyze.ir import IR_VERSION, fingerprint, ptd_ready, to_json, walk
 from .library import T
-from .extract.layout import parse_report
-from .extract.model import extract_model
-from .extract.package import open_package
+from .sources.pbix_file import PbixFileSource
+from .targets import registry as targets
 
 log = logging.getLogger(__name__)
 
@@ -34,14 +32,13 @@ STEPS = ["Open file", "Read report layout", "Decode semantic model", "Decode Pow
 PATTERN_NOTES = {
     "Mixed grain (fact + dimension)": "Mixes a fact-table aggregate with a dimension-table aggregate. On one flat "
                                       "joined dataset the dimension part repeats per fact row: compute each part at "
-                                      "its own grain (Insight SQL tab, an insight-grain MV in Incorta).",
+                                      "its own grain (Insight SQL tab).",
     "Dimension-grain aggregate": "Aggregates a dimension table: build it on a dataset of that table only, not on "
                                  "the fact join (which would count fact rows).",
-    "Filter-independent (ALL)": "Ignores report filters (FILTER(ALL(...))): keep it out of dashboard filter scope "
-                                "(Incorta: a groupBy() level-based measure).",
+    "Filter-independent (ALL)": "Ignores report filters (FILTER(ALL(...))): keep it out of dashboard filter scope.",
     "Total at a coarser grain (ALL)": "Takes a total with some filters or groupings removed (ALL / REMOVEFILTERS / "
                                       "ALLSELECTED on columns or a lookup table): a window over the insight's rows "
-                                      "in SQL (Insight SQL tab), a groupBy() level-based measure in Incorta.",
+                                      "in SQL (Insight SQL tab).",
     "Time intelligence": "Uses time-intelligence functions: rebuild with a date table (period offsets in SQL).",
 }
 
@@ -55,14 +52,31 @@ class Options:
     incorta_check: bool = True       # run each Power Query MV on the rows saved in the .pbix (DuckDB, local)
     explain_llm: bool = False        # glossary + business meaning per measure from the Claude API (pbi_insights.llm)
     reconcile: str = ""              # with incorta: "desktop" (Power BI Desktop via MCP) or "saved" (earlier truth CSVs)
-    decisions_dir: str = "decisions"  # recorded decisions per report: <dir>/<file stem>.json (git-ignored)
+    decisions_dir: str = "decisions"  # recorded decisions: <dir>/<target>/<file stem>.json (git-ignored)
+    targets: tuple[str, ...] = ()    # registered build targets to write (pbi_insights.targets); incorta=True adds incorta
+
+    def __post_init__(self):
+        self.targets = tuple(self.targets)
+        if self.incorta and "incorta" not in self.targets:
+            self.targets += ("incorta",)
+
+
+def decisions_file(decisions_dir: str | Path, target: str, stem: str) -> Path:
+    """The recorded decisions of one report for one target: <dir>/<target>/<stem>.json; the old place <dir>/<stem>.json
+    is read only when the new one does not exist, with a warning (tools/migrate_decisions.py --move moves it)."""
+    new, old = Path(decisions_dir) / target / f"{stem}.json", Path(decisions_dir) / f"{stem}.json"
+    if new.is_file() or not old.is_file():
+        return new
+    log.warning("recorded decisions read from the old place (%s/<report>.json): run tools/migrate_decisions.py "
+                "--move to keep them under %s/%s/", Path(decisions_dir).name, Path(decisions_dir).name, target)
+    return old
 
 
 def _reconcile(plan: dict, data: dict, out: Path, stem: str, mode: str) -> None:
     """Power BI truth vs the emulated Incorta build; warnings carry counts only (rows stay in the CSV files and the
     workbook)."""
     from .reconcile import run_reconcile
-    from .reconcile.compare import ACCEPTED, MATCH, NOT_RUN
+    from .validation.compare import ACCEPTED, MATCH, NOT_RUN
     try:
         counts = run_reconcile(plan, data, out, stem, mode=mode)
     except Exception as ex:  # noqa: BLE001 - the package is still written
@@ -92,8 +106,8 @@ class Result:
 def _jsonable(o):
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
         if type(o).__module__.endswith(".ir"):
-            return repr(o)
-        return {k: _jsonable(v) for k, v in dataclasses.asdict(o).items() if k != "ir"}
+            return to_json(o)                     # the IR contract (contracts/ir.schema.json)
+        return {f.name: _jsonable(getattr(o, f.name)) for f in dataclasses.fields(o)}
     if isinstance(o, dict):
         return {str(k): _jsonable(v) for k, v in o.items() if not str(k).startswith("_")}
     if isinstance(o, (list, tuple, set)):
@@ -118,13 +132,7 @@ def _measure_extras(m: dict) -> None:
         notes.append(f"Same value as [{m['depends_on'][0]}]: reuse that measure under a new name.")
     notes += [f"REVIEW: {r}" for r in tr.reviews]
     m["notes"] = notes
-    if [r for r in tr.reviews if not r.startswith(SQL_GAP_PREFIXES)]:
-        m["formulas"] = {"incorta": "(needs review: see the SQL)"}
-        return
-    f = {"incorta": tool_formulas(tr.ir)["incorta"]}
-    if m["pattern"] == "Mixed grain (fact + dimension)":
-        f["incorta"] = "(mixed grain: build a materialized view from the Insight SQL tab)"
-    m["formulas"] = f
+    m["fingerprint"] = fingerprint(tr.ir)        # the IR's shape, no names or literals
 
 
 def analyze(path: str | Path, options: Options | None = None, progress=None) -> dict:
@@ -132,26 +140,14 @@ def analyze(path: str | Path, options: Options | None = None, progress=None) -> 
     options = options or Options()
     say = progress or (lambda i, msg: None)
     t0 = time.time()
-    say(0, f"Opening {Path(path).name}")
-    pkg = open_package(path)
-    try:
-        say(1, "Reading report pages and visuals")
-        report = parse_report(pkg)
-        say(2, "Decoding the semantic model")
-        model = extract_model(pkg)
-    finally:
-        pkg.close()
-    say(3, "Decoding Power Query and native SQL")
-    sources = analyze_sources(model)
+    bundle = PbixFileSource().open(path, progress=say)    # steps 0-3
+    report, model, sources = bundle.report, bundle.model, bundle.sources
     src_dialect = source_dialect(sources)
     dialect = SQL_DIALECT
     say(4, "Translating DAX measures and calculated columns to SQL")
     planner = Planner(report, model, dialect=dialect, view_prefix=options.view_prefix)
     say(5, "Planning each insight and generating reference SQL")
     plans = planner.plan_report()
-    for p in plans:                       # Incorta only: drop the other tools' visual hints
-        p.pop("quicksight", None)
-        p.pop("tableau", None)
     usage: dict[str, list] = {}
     for p in plans:
         for ln in p.get("lineage", []):
@@ -213,9 +209,25 @@ def analyze(path: str | Path, options: Options | None = None, progress=None) -> 
         "seconds": round(time.time() - t0, 1), "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "version": __version__, "warnings": report.get("warnings", []) + model.get("warnings", []) + check_warnings,
     }
-    return {"summary": summary, "options": dataclasses.asdict(options), "report": report, "model": model,
+    # the analysis is the same whatever targets are asked for, so they stay out of its options
+    opts = {k: v for k, v in dataclasses.asdict(options).items() if k != "targets"}
+    data = {"summary": summary, "options": opts, "report": report, "model": model,
             "sources": sources, "measures": measures, "plans": plans, "views": views, "findings": findings,
-            "decisions": decisions, "checks": checks, "graph": planner.graph, "naming": planner.naming}
+            "decisions": decisions, "checks": checks, "graph": planner.graph, "naming": planner.naming,
+            "ir_version": IR_VERSION, "provenance": bundle.provenance}
+    errors: list[dict] = []
+    try:                                          # optional enrichment (AGENTS.md "Errors"): the run goes on
+        tabs = TabModel(data)
+    except Exception as e:                        # noqa: BLE001 - recorded in pattern_match_errors, never silent
+        tabs = None
+        errors.append({"step": "tab_model", "error": type(e).__name__})
+        log.warning("pattern matching skipped: the tab model could not be built (%s)", type(e).__name__)
+    data["pattern_matches"] = tabs.pattern_matches(errors) if tabs else {}    # library patterns, no home
+    data["pattern_match_errors"] = sorted(errors, key=lambda e: (e.get("step", ""), e.get("measure", ""),
+                                                                 e["error"]))       # always there, [] when none failed
+    if errors and tabs:
+        log.warning("pattern matching failed on %d measure(s) or column(s): see pattern_match_errors", len(errors))
+    return data
 
 
 def run(path: str | Path, out_dir: str | Path, options: Options | None = None, progress=None) -> Result:
@@ -227,48 +239,33 @@ def run(path: str | Path, out_dir: str | Path, options: Options | None = None, p
     options = options or Options()
     data = analyze(path, options, progress)
     stem = Path(path).stem
-    pkg = None
-    if options.incorta:
+    zips: dict[str, Path] = {}
+    for name in options.targets:
+        target = targets.get(name)          # KeyError for a target that is not registered
         try:
-            from .incorta.package import write_package
-            from .incorta.plan import build_plan, classify_tabs
-
-            say(7, "Planning the Incorta build (rules from the build spec)")
-            plan = build_plan(data, schema=options.incorta_schema or None, report_name=stem,
-                              check_data=options.incorta_check, classify=False)
-            say(8, "Classifying tabs for Incorta")
-            classify_tabs(plan)
-            from .incorta.decisions import apply as apply_decisions
-            apply_decisions(plan, Path(options.decisions_dir) / f"{stem}.json")
-            from .incorta.decisions import warnings as decision_warnings
-            data["summary"].setdefault("warnings", []).extend(decision_warnings(plan) + list(plan.get("rule_errors") or []))
-            data["summary"].setdefault("warnings", []).extend((plan.get("tab_closure") or {}).get("warnings") or [])
+            plan = target.plan(data, {"schema": options.incorta_schema, "report_name": stem,
+                                      "check_data": options.incorta_check, "progress": say})
+            target.apply_decisions(plan, decisions_file(options.decisions_dir, name, stem))
+            data["summary"].setdefault("warnings", []).extend(target.warnings(plan))
             if options.reconcile:
                 say(8, "Reconciling every insight with Power BI")
                 _reconcile(plan, data, out, stem, options.reconcile)
-            say(8, "Writing the Incorta build package")
-            pkg = write_package(plan, data, out, stem=stem)
-            plan["files"], plan["build_steps"] = pkg["sql_files"], pkg["build_steps"]
-            data["incorta"] = plan
-            s = plan["summary"]
-            data["summary"]["incorta"] = {"package": pkg["zip"].name, "schema": s["schema"], "mvs": s["mvs"],
-                                          "joins": s["joins"], "formula_columns": s["formula_columns"],
-                                          "measures_needing_design": s["measures_needing_design"],
-                                          "power_query_mvs": s.get("power_query_mvs", 0),
-                                          "tab_classes": s.get("tab_classes", {}),
-                                          "measures_by_home": s.get("measures_by_home", {}),
-                                          "schema_prereqs": s.get("schema_prereqs", {}),
-                                          "reconciled": s.get("reconciled", {}),
-                                          "checks": dict(collections.Counter(c["status"] for c in plan.get("pq_checks") or []))}
+            say(8, f"Writing the {target.title} build package")
+            pkg = target.write_package(plan, data, out, stem)
+            data[name] = plan
+            data["summary"][name] = target.summary(plan, pkg)
             data["summary"].setdefault("warnings", []).extend(pkg["warnings"])
+            zips[name] = pkg["zip"]
         except Exception as ex:  # noqa: BLE001 - the workbook is still written
-            log.exception("Incorta package failed")
-            pkg = None
-            data.pop("incorta", None)
-            data["summary"].pop("incorta", None)
+            log.exception("%s package failed", target.title)
+            zips.pop(name, None)
+            data.pop(name, None)
+            data["summary"].pop(name, None)
             data["summary"].setdefault("warnings", []).append(
-                f"Incorta package not built ({type(ex).__name__}: {ex}). The workbook is complete; "
+                f"{target.title} package not built ({type(ex).__name__}: {ex}). The workbook is complete; "
                 f"send this message to the tool's maintainer.")
+        else:
+            target.advise(data)            # the target's own wording, in data[name]["advice"]
     if options.explain_llm:
         say(9, "Writing business meanings (AI)")
         try:
@@ -299,4 +296,4 @@ def run(path: str | Path, out_dir: str | Path, options: Options | None = None, p
     data["model"].pop("_handle", None)
     del handle
     return Result(workbook=wb_path, json_path=json_path, summary=data["summary"],
-                  warnings=data["summary"].get("warnings", []), data=data, incorta_zip=pkg["zip"] if pkg else None)
+                  warnings=data["summary"].get("warnings", []), data=data, incorta_zip=zips.get("incorta"))
